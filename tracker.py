@@ -268,7 +268,12 @@ class Engine:
         got = self.jm.prices([(p["slug"], p["extra"].get("size") or "OS") for p in ps], pin, way == "jq")
         if way == "jq":
             self.save_quick(pin)
-        return {p["id"]: (got or {}).get(p["slug"]) for p in ps}
+        out = {p["id"]: (got or {}).get(p["slug"]) for p in ps}
+        for p in ps:                                          # JioMart gives the Quick store's answer where Quick sells the product: count it once, under Quick
+            r = out[p["id"]]
+            if way == "jm" and "jq" in p["ways"] and r and r["available"] and r.get("by_quick"):
+                out[p["id"]] = shops.row(delivery="Sold by Quick here")
+        return out
 
     def save_quick(self, pin):
         for s in (self.jm.quick.get(str(pin)) or (0, []))[1]:
@@ -415,6 +420,8 @@ class Engine:
                 r, note = self.look(way, [p], pin)[p["id"]], ""
                 if r is None:
                     r, note = shops.row(), "No Quick store" if way == "jq" else "Pincode not served"
+                if not r["available"] and r["delivery"]:
+                    note = r["delivery"]
                 self.db.run("INSERT OR REPLACE INTO hits VALUES(?,?,?,?,?,?,?,?,?)", sid, pin, city, int(r["available"]), r["price"], r["qty"], r["delivery"], r["store_name"] or r["store"], note)
                 self.db.run("UPDATE scans SET done=done+1, found=found+? WHERE id=?", int(r["available"]), sid)
             except Exception as e:

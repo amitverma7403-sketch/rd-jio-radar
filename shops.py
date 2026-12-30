@@ -340,7 +340,7 @@ class JioMart:
                 continue                                      # it would come from the courier warehouse: not a Quick answer
             pr, st, qty = x.get("price") or {}, x.get("store") or {}, num(x.get("quantity")) or 0
             out[x["slug"]] = row(qty > 0 and x.get("is_serviceable") is not False, price=num(pr.get("effective")) or None, mrp=num(pr.get("marked")) or None, qty=qty or None,
-                                 delivery=(way.get("delivery_promise") or x.get("delivery_promise") or {}).get("message"), store=str(st.get("uid") or "") or None, store_name=st.get("name"))
+                                 delivery=(way.get("delivery_promise") or x.get("delivery_promise") or {}).get("message"), store=str(st.get("uid") or "") or None, store_name=st.get("name"), by_quick=way.get("journey") == "quickcommerce")
         return out
 
     def listing(self, url, page):
