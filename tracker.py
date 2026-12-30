@@ -2,6 +2,7 @@
 tracker.py - the engine: checks stock and price, finds where a product is available, sends Telegram alerts.
 Run:  python3 tracker.py                      (tracker + bot + dashboard)
       python3 tracker.py test <link> [pin]    (one check, shows every step; sends nothing)
+      python3 tracker.py crawltest            (tries the crawler on both shops; sends nothing)
 """
 import collections
 import datetime
@@ -50,9 +51,9 @@ SETTINGS = {
     "workers": (12, 1, 100, "Workers", "Checks running at the same time."),
     "drop_pct": (1, 0, 90, "Price drop alert from (%)", "Smaller drops are saved but not sent."),
     "repeat_min": (0, 0, 1440, "Repeat stock alert (minutes)", "0 = one alert when it comes in stock. 5 = again every 5 minutes while it stays."),
-    "list_min": (20, 3, 1440, "Check lists every (minutes)", "Whole collections and searches."),
-    "list_drop_pct": (5, 0, 90, "List price drop from (%)", "For products found through a list."),
-    "list_pages": (40, 1, 300, "Pages per list", "Reliance and collections have 12 products a page, JioMart categories 50."),
+    "list_min": (20, 3, 1440, "Crawl again every (minutes)", "Each category is read again this long after its last round."),
+    "list_drop_pct": (5, 0, 90, "Crawler: price drop from (%)", "Alert for products found by the crawler."),
+    "list_pages": (400, 1, 2000, "Pages per category", "Reliance has 20 products a page, JioMart 50, collections 12."),
 }
 
 
@@ -120,6 +121,10 @@ class DB:
         CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
         """)
         self.run("UPDATE scans SET status='stopped' WHERE status='running'")
+        have = {r["name"] for r in self.all("PRAGMA table_info(lists)")}
+        for col in ("done INT DEFAULT 0", "total INT DEFAULT 0", "tried REAL"):
+            if col.split()[0] not in have:
+                self.run("ALTER TABLE lists ADD COLUMN " + col)
 
     def run(self, q, *a):
         with self.lock, self.c:
@@ -146,7 +151,8 @@ class Engine:
         places = {r["pin"]: json.loads(r["data"]) for r in self.db.all("SELECT * FROM places")}
         self.rd, self.jm = shops.Reliance(rd), shops.JioMart(jm, places, lambda p: self.db.run("INSERT OR REPLACE INTO places VALUES(?,?)", p["pin"], json.dumps(p)))
         self.stop_scan, self.scan_lock, self.add_lock, self.rd_info = set(), threading.Lock(), threading.Lock(), {}
-        self.gates = {}
+        self.gates, self.told, self.wake_lists, self.busy = {}, {}, threading.Event(), {}
+        self.crawling = (self.db.one("SELECT v FROM settings WHERE k='crawling'") or {}).get("v") != "0"
         self.started, self.round = time.time(), {}
         self.outbox, self.wake, self._seen_quick = collections.deque(), threading.Event(), set()
         self.apply()
@@ -455,56 +461,104 @@ class Engine:
             t.append(f"… and {len(by) - 40} more cities (full list on the dashboard)")
         return "\n".join(t)
 
-    # ---- lists: price drops across a whole collection / category / search
-    def add_list(self, text):
+    # ---- crawler: price drops across a whole category / collection / search
+    def categories(self, shop, fresh=False):
+        """The shop's category list, read from the site and kept for a day."""
+        r = self.db.one("SELECT v FROM settings WHERE k=?", "cats_" + shop)
+        old = json.loads(r["v"]) if r else None
+        if old and not fresh and time.time() - old["at"] < 86400:
+            return old["rows"]
+        try:
+            rows = (self.rd if shop == "rd" else self.jm).categories()
+        except ShopError:
+            if old:
+                return old["rows"]                            # yesterday's list is better than none
+            raise
+        phone = lambda c: 0 if re.search(r"smart ?phone|^mobiles", c["name"], re.I) else 1  # noqa: E731
+        rows.sort(key=lambda c: (phone(c), c["group"] == "Whole departments", -(c["count"] or 0)))
+        self.db.run("INSERT OR REPLACE INTO settings VALUES(?,?)", "cats_" + shop, json.dumps({"at": time.time(), "rows": rows}))
+        return rows
+
+    def add_list(self, text, name=None):
         k = parse_link(text)
         if not k or k["kind"] != "list":
             raise ValueError("Paste a /collection/… link, or a /products?… link (category or search), from either site.")
         if self.db.one("SELECT 1 FROM lists WHERE url=?", k["url"]):
-            raise ValueError("This list is already added.")
-        rows, _ = (self.rd if k["shop"] == "rd" else self.jm).listing(k["url"], None)
-        if not rows:
-            raise ValueError("The shop returned no products for this link.")
-        name = (k["slug"] or re.sub(r"[?&]?(\w+)=", r" ", k["url"].split("?", 1)[-1])).replace("-", " ").replace("+", " ").replace("%20", " ").strip()
-        name = re.sub(r"\s+sku$", "", name, flags=re.I).title()[:80]
-        i = self.db.run("INSERT INTO lists(shop,url,name) VALUES(?,?,?)", k["shop"], k["url"], name).lastrowid
+            raise ValueError("This is already being crawled.")
+        if not name:
+            if not (self.rd if k["shop"] == "rd" else self.jm).listing(k["url"], None)[0]:
+                raise ValueError("The shop returned no products for this link.")
+            name = (k["slug"] or re.sub(r"[?&]?(\w+)=", r" ", k["url"].split("?", 1)[-1])).replace("-", " ").replace("+", " ").replace("%20", " ").strip()
+            name = re.sub(r"\s+sku$", "", name, flags=re.I).title()
+        i = self.db.run("INSERT INTO lists(shop,url,name) VALUES(?,?,?)", k["shop"], k["url"], name[:80]).lastrowid
         self.wake_lists.set()
         return i
 
-    wake_lists = threading.Event()
+    def crawl(self, shop, urls):
+        """Starts the crawl of the chosen categories. -> how many are new"""
+        names, n = {c["url"]: c for c in self.categories(shop)}, 0
+        for u in urls:
+            if u in names and not self.db.one("SELECT 1 FROM lists WHERE url=?", u):
+                self.add_list(u, names[u]["name"])
+                n += 1
+        return n
+
+    def crawl_on(self, on):
+        self.crawling = bool(on)
+        self.db.run("INSERT OR REPLACE INTO settings VALUES('crawling',?)", "1" if on else "0")
+        log("crawler " + ("running" if on else "stopped"))
+        self.wake_lists.set()
 
     def check_list(self, L):
         shop, page, seen, drops, now = self.rd if L["shop"] == "rd" else self.jm, None, set(), [], time.time()
-        first = not L["checked"]
+        first, limit, ended = not L["checked"], self.get("list_drop_pct"), False
         for _ in range(int(self.get("list_pages"))):
-            rows, page = shop.listing(L["url"], page)
-            new = [r for r in rows if r["slug"] not in seen]
-            for r in new:
-                seen.add(r["slug"])
-                o = self.db.one("SELECT * FROM list_items WHERE list=? AND slug=?", L["id"], r["slug"])
+            row = self.db.one("SELECT active FROM lists WHERE id=?", L["id"])
+            if not self.crawling or self.paused or not row or not row["active"]:
+                break                                         # stopped or deleted while running
+            rows, page, total = shop.listing(L["url"], page)
+            new = {r["slug"]: r for r in rows if r["slug"] not in seen}
+            seen.update(new)
+            old = {o["slug"]: o for o in self.db.all(f"SELECT * FROM list_items WHERE list=? AND slug IN ({','.join('?' * len(new))})", L["id"], *new)} if new else {}
+            save = []
+            for r in new.values():
+                o = old.get(r["slug"])
                 base, low, prev, changed = (o["base"], o["low"], o["prev"], o["changed"]) if o else (r["price"], r["price"], None, None)
                 if o and o["price"] != r["price"]:
                     prev, changed = o["price"], now
                 if r["price"] > base:
                     base = r["price"]
-                elif r["price"] < base and (base - r["price"]) / base * 100 >= self.get("list_drop_pct"):
+                elif r["price"] < base and (base - r["price"]) / base * 100 >= limit:
                     if r["ok"]:
                         drops.append((r, base, low))
                     base = r["price"]
-                self.db.run("INSERT OR REPLACE INTO list_items VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", L["id"], r["slug"], clean_title(r["title"]), r["url"], r["image"], r["price"], r["mrp"], base, min(low, r["price"]), prev, changed, now)
+                save.append((L["id"], r["slug"], clean_title(r["title"]), r["url"], r["image"], r["price"], r["mrp"], base, min(low, r["price"]), prev, changed, now))
+            with self.db.lock, self.db.c:
+                self.db.c.executemany("INSERT OR REPLACE INTO list_items VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", save)
+                self.db.c.execute("UPDATE lists SET done=?, total=? WHERE id=?", (len(seen), max(total, len(seen)), L["id"]))
             if not page or not new:                           # a page with nothing new = the end (or the shop repeats itself)
+                ended = True
                 break
-        self.db.run("UPDATE lists SET checked=?, items=?, error=NULL WHERE id=?", time.time(), len(seen), L["id"])
+        else:
+            ended = True
+        if ended:
+            self.db.run("UPDATE lists SET checked=?, tried=?, items=?, error=? WHERE id=?", time.time(), time.time(), len(seen), None if seen else "the shop returned no products", L["id"])
         drops.sort(key=lambda d: (d[0]["price"] - d[1]) / d[1])
-        for r, was, low in ([] if first else drops[:10]):
+        fresh = []
+        for d in ([] if first else drops):                    # the same product can be in two lists, or be tracked on its own: one alert only
+            k = (L["shop"], d[0]["slug"])
+            if self.told.get(k) != d[0]["price"] and not self.db.one("SELECT 1 FROM products WHERE shop=? AND slug=? AND active=1", *k):
+                self.told[k] = d[0]["price"]
+                fresh.append(d)
+        for r, was, low in fresh[:10]:
             e = html.escape
             self.push("drop", None, L["shop"], clean_title(r["title"]), "\n".join([
                 f"📉 <b>PRICE DROP: {SHOP[L['shop']]}</b>", "", f"📦 <b>{e(clean_title(r['title']))}</b>",
                 f"💰 <b>{inr(r['price'])}</b> (was {inr(was)}, down {inr(was - r['price'])} / {(was - r['price']) / was * 100:.0f}%)",
                 "🏆 Lowest price so far" if r["price"] <= low else f"📊 Lowest so far: {inr(low)}", f"🗂 {e(L['name'])}", "", f"🔗 {e(affiliate(r['url']))}"]), r["url"])
-        if len(drops) > 10 and not first:
-            self.push("drop", None, L["shop"], f"{len(drops) - 10} more drops in {L['name']}", f"📉 {len(drops) - 10} more price drops in <b>{html.escape(L['name'])}</b>. See them on the dashboard, Price drops page.", L["url"])
-        log(f"[list] {L['name']}: {len(seen)} products, {len(drops)} drops" + (" (first round, prices saved)" if first else ""))
+        if len(fresh) > 10:
+            self.push("drop", None, L["shop"], f"{len(fresh) - 10} more drops in {L['name']}", f"📉 {len(fresh) - 10} more price drops in <b>{html.escape(L['name'])}</b>. See them on the dashboard, Price drops page.", L["url"])
+        log(f"[crawl] {SHOP[L['shop']]} {L['name']}: {len(seen)} products, {len(drops)} drops" + (" (first round, prices saved)" if first else "") + ("" if ended else ", stopped early"))
 
     # ---- loops
     def loop(self, shop):
@@ -520,20 +574,29 @@ class Engine:
                     log(f"[error] {shop} round: {e!r}")
             self.wake.wait(max(1.0, self.get("cycle_s") - (time.time() - t0)))
 
-    def list_loop(self):
+    def next_list(self, shop):
+        """New categories first, then the one waiting longest. After a failure a category rests 5 minutes."""
+        now = time.time()
+        for L in self.db.all("SELECT * FROM lists WHERE active=1 AND shop=? ORDER BY checked IS NOT NULL, checked, id", shop):
+            if (not L["checked"] or now - L["checked"] >= self.get("list_min") * 60) and (not L["error"] or now - (L["tried"] or 0) >= 300):
+                return L
+
+    def list_loop(self, shop):
         while True:
             self.wake_lists.clear()
-            for L in self.db.all("SELECT * FROM lists WHERE active=1"):
-                if self.paused or (L["checked"] and time.time() - L["checked"] < self.get("list_min") * 60):
-                    continue
+            L = None if self.paused or not self.crawling else self.next_list(shop)
+            if L:
+                self.busy[shop] = L["id"]
                 try:
                     self.check_list(L)
                 except Exception as e:
-                    self.db.run("UPDATE lists SET error=? WHERE id=?", str(e)[:200] or type(e).__name__, L["id"])
-                    log(f"[list] {L['name']}: {e}")
+                    self.db.run("UPDATE lists SET error=?, tried=? WHERE id=?", str(e)[:200] or type(e).__name__, time.time(), L["id"])
+                    log(f"[crawl] {L['name']} failed: {e}")
+                self.busy.pop(shop, None)
+                continue
             self.db.run("DELETE FROM alerts WHERE at<?", time.time() - 60 * 86400)
             self.db.run("DELETE FROM hits WHERE scan IN (SELECT id FROM scans WHERE at<?)", time.time() - 30 * 86400)
-            self.wake_lists.wait(30)
+            self.wake_lists.wait(10)
 
     def send_loop(self):
         tries = 0
@@ -618,6 +681,7 @@ Send a product link from JioMart or Reliance Digital, then:
 /where JM001 delhi - only one city or some pincodes
 /target JM001 15000 - alert at this price (0 = off)
 /quick JM001 on - JioMart Quick too (on / off / only)
+/crawl - crawl a whole category for price drops
 /list - all products
 /active - what is being tracked"""
 
@@ -673,7 +737,7 @@ class Bot(threading.Thread):
                 return self.say(chat, HELP)
             if k["kind"] == "list":
                 E.add_list(text)
-                return self.say(chat, "✅ List added. Prices are saved in the first round, then every drop is sent.")
+                return self.say(chat, "✅ The crawl has started. Prices are saved in the first round, then every drop is sent.")
             p, new = E.add(text)
             self.wait[chat] = p["id"]
             return self.say(chat, f"{'✅ Saved' if new else 'ℹ️ Already saved'}\n📦 <b>{html.escape(p['title'])}</b>\n🆔 <code>{p['id']}</code>\n\n📍 Reply with pincodes or a city to start tracking.\nOr /where {p['id']} to see where it is available.")
@@ -682,6 +746,18 @@ class Bot(threading.Thread):
         if cmd in ("/list", "/product", "/products", "/active"):
             ps = [p for p in E.products() if cmd != "/active" or p["active"]]
             return self.say(chat, "\n\n".join(f"{'🟢' if p['active'] else '⚪'} <code>{p['id']}</code> {html.escape(p['title'])}\n📍 {len(p['pins'])} pincodes · {', '.join(SHOP[x] for x in p['ways'])}" for p in ps) or "📭 Nothing here yet. Send a product link.")
+        if cmd == "/crawl":
+            shop = {"rd": "rd", "reliance": "rd", "jm": "jm", "jiomart": "jm"}.get(a[0].lower()) if a else None
+            if not shop:
+                L = E.db.all("SELECT * FROM lists ORDER BY id")
+                return self.say(chat, "Usage: /crawl rd smart phones   or   /crawl jm mobiles\n\n" + "\n".join(f"{'🟢' if x['active'] else '⚪'} {SHOP[x['shop']]}: {html.escape(x['name'])} · {x['items']:,} products" for x in L[:60]))
+            word = " ".join(a[1:]).lower()
+            hit = [c for c in E.categories(shop) if word and word in c["name"].lower()]
+            exact = [c for c in hit if c["name"].lower() == word]
+            if len(exact or hit) != 1:
+                return self.say(chat, ("Which one?\n" if hit else "No category has that name. Some of them:\n") + "\n".join(f"/crawl {shop} {html.escape(c['name'])}" for c in (hit or E.categories(shop))[:25]))
+            c = (exact or hit)[0]
+            return self.say(chat, f"✅ Crawling {html.escape(c['name'])}. Prices are saved in the first round, then every drop is sent." if E.crawl(shop, [c["url"]]) else "ℹ️ Already being crawled.")
         p = E.product(a[0]) if a else None
         if cmd not in ("/add", "/remove", "/check", "/where", "/target", "/quick"):
             return self.say(chat, HELP)
@@ -752,13 +828,33 @@ def test(link, pin):
             print(f"FAILED  {name}: {type(e).__name__} {e}")
 
 
+def crawltest():
+    """python3 tracker.py crawltest   (reads the categories and two pages of phones from both shops)"""
+    E = Engine(":memory:")
+    for shop, api in (("rd", E.rd), ("jm", E.jm)):
+        try:
+            cats = E.categories(shop)
+            print(f"OK      {SHOP[shop]}: {len(cats)} categories, first: {', '.join(c['name'] for c in cats[:6])}")
+            c, page, slugs = cats[0], None, set()
+            for n in (1, 2):
+                rows, page, total = api.listing(c["url"], page)
+                slugs |= {r["slug"] for r in rows}
+                print(f"{'OK     ' if rows else 'EMPTY  '} {c['name']} page {n}: {len(rows)} products, {len(slugs)} different so far, {total} in all" + (f", e.g. {rows[0]['title']} {rows[0]['price']}" if rows else ""))
+                if not page:
+                    break
+            if shop == "jm":
+                print("        form:", api.form)
+        except Exception as e:
+            print(f"FAILED  {SHOP[shop]}: {type(e).__name__} {e}")
+
+
 def main():
     E = Engine()
     log(f"Jio Radar started | products {len(E.products())} | places {len(LOCATIONS):,} | proxy RD {'on' if E.clients['rd'].proxy else 'off'}, JioMart {'on' if E.clients['jm'].proxy else 'off'}")
     for w in ("rd", "jm"):
         if not all(tg_target(w)[:2]):
             log(f"[telegram] {SHOP[w]}: no bot token / chat id in .env, alerts stay on the dashboard")
-    for t, a in ((E.loop, ("rd",)), (E.loop, ("jm",)), (E.list_loop, ()), (E.send_loop, ())):
+    for t, a in ((E.loop, ("rd",)), (E.loop, ("jm",)), (E.list_loop, ("rd",)), (E.list_loop, ("jm",)), (E.send_loop, ())):
         threading.Thread(target=t, args=a, daemon=True).start()
     for token in {tg_target("rd")[0], tg_target("jm")[0], tg_target("jq")[0]} - {""}:
         Bot(E, token).start()
@@ -769,5 +865,7 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[1] == "test":
         test(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "110025")
+    elif sys.argv[1:] == ["crawltest"]:
+        crawltest()
     else:
         main()

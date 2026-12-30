@@ -27,7 +27,7 @@ def overview(E):
             "n": {"products": db.one("SELECT COUNT(*) n FROM products")["n"], "active": db.one("SELECT COUNT(*) n FROM products WHERE active=1")["n"],
                   "stock": db.one("SELECT COUNT(DISTINCT pid) n FROM state WHERE available=1")["n"], "alerts": db.one("SELECT COUNT(*) n FROM alerts WHERE at>?", time.time() - 86400)["n"],
                   "drops": db.one("SELECT COUNT(*) n FROM alerts WHERE kind='drop' AND at>?", time.time() - 86400)["n"], "quick": db.one("SELECT COUNT(DISTINCT id) n FROM quick")["n"],
-                  "lists": db.one("SELECT COUNT(*) n FROM lists")["n"]}}
+                  "lists": db.one("SELECT COUNT(*) n FROM lists")["n"], "crawled": db.one("SELECT COUNT(DISTINCT slug) n FROM list_items")["n"]}}
 
 
 def products(E):
@@ -108,6 +108,16 @@ def action(E, a, b):
         return {"n": len(pins)}
     if a == "list_add":
         return {"id": E.add_list(b.get("url"))}
+    if a == "crawl":
+        n = E.crawl("rd" if b.get("shop") == "rd" else "jm", list(b.get("urls") or [])[:600])
+        return {"n": n}
+    if a == "crawl_on":
+        E.crawl_on(b.get("on"))
+        return {}
+    if a == "list_now":
+        E.db.run("UPDATE lists SET active=1, error=NULL, tried=NULL, checked=CASE WHEN checked IS NULL THEN NULL ELSE 1 END WHERE id=?", int(b["id"]))
+        E.wake_lists.set()
+        return {}
     if a == "list_edit":
         E.db.run("UPDATE lists SET active=? WHERE id=?", int(bool(b["active"])), int(b["id"]))
         return {}
@@ -150,8 +160,18 @@ def read(E, path, q):
     if path == "alerts":
         return E.db.all("SELECT * FROM alerts ORDER BY id DESC LIMIT 200")
     if path == "lists":
-        return {"lists": E.db.all("SELECT * FROM lists ORDER BY id DESC"),
+        return {"on": E.crawling, "busy": list(E.busy.values()), "lists": E.db.all("SELECT * FROM lists ORDER BY id DESC"),
                 "drops": E.db.all("SELECT i.*, l.shop, l.name FROM list_items i JOIN lists l ON l.id=i.list WHERE i.prev IS NOT NULL AND i.price<i.prev ORDER BY i.changed DESC LIMIT 200")}
+    if path == "cats":
+        shop, have = "rd" if g("shop") == "rd" else "jm", {r["url"] for r in E.db.all("SELECT url FROM lists")}
+        try:
+            return {"rows": [dict(c, on=c["url"] in have) for c in E.categories(shop, g("fresh") == "1")]}
+        except ShopError as e:
+            return {"rows": [], "error": f"{T.SHOP[shop]} did not give its category list: {e}"}
+    if path == "items":                                     # everything the crawler has seen, biggest discount first
+        like, cond = f"%{g('q')}%", "" if g("shop") not in ("rd", "jm") else f" AND l.shop='{g('shop')}'"
+        return E.db.all(f"SELECT i.slug, i.title, i.url, i.image, i.price, i.mrp, MIN(i.low) low, i.seen, l.shop, l.name FROM list_items i JOIN lists l ON l.id=i.list WHERE i.title LIKE ?{cond} "
+                        "GROUP BY l.shop, i.slug ORDER BY CASE WHEN i.mrp>i.price THEN (i.mrp-i.price)/i.mrp ELSE 0 END DESC LIMIT 200", like)
     if path == "settings":
         return [{"k": k, "v": E.get(k), "min": s[1], "max": s[2], "label": s[3], "hint": s[4]} for k, s in T.SETTINGS.items()]
     if path == "cities":

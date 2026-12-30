@@ -223,12 +223,13 @@ class Reliance:
         return row(not no and (ship or (a.get("is_hd") and when)), qty=qty or None, delivery=when, store=store)
 
     def listing(self, url, page):
-        """One page of a collection / search link -> ([items], next page or None)."""
+        """One page of a collection / category / search link -> ([items], next page or None, how many products in all)."""
         u, n = urlsplit(url), int(page or 1)
         q = {"page_id": "*", "page_no": n, "page_size": 12, "page_type": "number"}
         if u.path.startswith("/collection/"):
             path = f"/ext/raven-api/catalog/v1.0/collections/{u.path.split('/')[2]}/items"
         else:
+            q["page_size"] = 20
             path, qs = "/ext/raven-api/catalog/v1.0/products", {k: v[0] for k, v in parse_qs(u.query).items() if not k.startswith(("page_", "internal_", "utm_"))}
             if qs.get("q"):
                 q["q"] = qs.pop("q")
@@ -238,6 +239,14 @@ class Reliance:
             if qs:
                 q["f"] = ":::".join(f"{k}:{v}" for k, v in qs.items())
         return listing_rows(self.c.call("GET", f"{RD}{path}?{urlencode(q)}", headers=self._auth()), RD, n + 1)
+
+    def categories(self):
+        """Every category of the site: [{group, name, count, url}]. The site sends the full list along with any category page."""
+        d = self.c.call("GET", f"{RD}/ext/raven-api/catalog/v1.0/products?{urlencode({'filters': 'true', 'page_id': '*', 'page_no': 1, 'page_size': 12, 'page_type': 'number', 'f': 'category:smart-phones'})}", headers=self._auth())
+        f = next((x for x in (d or {}).get("filters") or [] if (x.get("key") or {}).get("name") == "category"), None)
+        if not f:
+            raise ShopError("the category list was not in the answer")
+        return [{"group": "Electronics", "name": v.get("display") or v["value"], "count": v.get("count"), "url": f"{RD}/products?category={v['value']}"} for v in f["values"] if v.get("value")]
 
 
 class JioMart:
@@ -353,13 +362,70 @@ class JioMart:
             path, q, nxt = "/products", {"page_id": page or "*", "page_size": 50, "sort_on": qs.pop("sort_on", "popular")}, None
             if qs.get("q"):
                 q["q"] = qs.pop("q")
-            q["f"] = ":::".join(f"{k}:{v}" for k, v in qs.items())
-        return listing_rows(self.c.call("GET", f"{JM}/ext/vertex/application/api/v1.0{path}?{urlencode({k: v for k, v in q.items() if v != ''})}", headers=self._head(), sdk="1.10.3-89"), JM, nxt)
+            return self._forms([f"{k}:{v}" for k, v in qs.items()], lambda f, h: self._list(path, dict(q, f=f), h, nxt), lambda r: r[0] or page)
+        return self._list(path, q, self._head(), nxt)
+
+    def _list(self, path, q, head, nxt):
+        return listing_rows(self.c.call("GET", f"{JM}/ext/vertex/application/api/v1.0{path}?{urlencode({k: v for k, v in q.items() if v != ''})}", headers=head, sdk="1.10.3-89"), JM, nxt)
+
+    form = None                                               # which of the three forms below JioMart answers; found once, then kept
+
+    def _forms(self, filters, ask, good):
+        """JioMart wants to be told the kind of delivery with a category. Tries: courier, nothing, the Quick stores of one Delhi area."""
+        err, last = None, None
+        for form in ([self.form] if self.form else ["courier", "plain", "quick"]):
+            f, head = list(filters), self._head()
+            if form == "courier":
+                f += ["journey:standard", "store_ids:"]
+            elif form == "quick":
+                place = self.place("110025")
+                st = self.stores(place) if place else []
+                f += ["journey:quickcommerce", "store_ids:" + "||".join(f"{s['id']}#{(s['dept'] or '').upper()}" for s in st)]
+                head = self._head(place, [s["polygon"] for s in st])
+            try:
+                last = ask(":::".join(f), head)
+            except ShopError as e:
+                err = e
+                continue
+            if good(last):
+                self.form = form
+                return last
+        if last is None:
+            raise err or ShopError("no answer")
+        return last
+
+    def categories(self):
+        """[{group, name, count, url}], from the site's own filter list (department > category)."""
+        def ask(f, head):
+            d = self.c.call("GET", f"{JM}/ext/vertex/application/api/v1.0/filters?{urlencode({'f': re.sub(r'#[A-Z]*', '', f)} if f else {})}", headers=head, sdk="1.10.3-89")
+            return {x["key"]["name"]: x["values"] for x in (d or {}).get("filters") or [] if x.get("key")}
+        keep, self.form = self.form, None                     # the filter call and the product call may accept different forms
+        try:
+            d = self._forms([], ask, lambda r: r.get("l1_category"))
+        finally:
+            self.form = keep
+        dep = {v.get("uid"): v for v in d.get("department") or []}
+        l1 = {v.get("uid"): v for v in d.get("l1_category") or []}
+        out = []
+        for level, rows in (("l1_category", d.get("l1_category") or []), ("l2_category", d.get("l2_category") or [])):
+            for v in rows:
+                h = (v.get("hierarchy") or [{}])[0]
+                up, one = dep.get(h.get("department")), l1.get(h.get("l1"))
+                q = {}
+                if up:
+                    q["department"] = up["value"]
+                if level == "l2_category" and one:
+                    q["l1_category"] = one["value"]
+                q[level] = v["value"]
+                out.append({"group": (one or {}).get("display") or "Other" if level == "l2_category" else "Whole departments", "name": v.get("display") or v["value"], "count": v.get("count"), "url": f"{JM}/products?{urlencode(q)}"})
+        if not out:
+            raise ShopError("the category list was empty")
+        return out
 
 
 def listing_rows(d, base, nxt):
     if d is None:
-        return [], None
+        return [], None, 0
     if not isinstance(d.get("items"), list):
         raise ShopError("the list answer had no items")
     out = []
@@ -370,4 +436,4 @@ def listing_rows(d, base, nxt):
             out.append({"slug": x["slug"], "title": x.get("name") or x["slug"], "price": price, "mrp": low(pr.get("marked")) or None, "ok": x.get("sellable") is not False,
                         "url": f"{base}/product/{x['slug']}", "image": next((m.get("url") for m in x.get("medias") or [] if m.get("url")), None)})
     pg = d.get("page") or {}
-    return out, ((nxt or pg.get("next_id")) if pg.get("has_next") and d["items"] else None)
+    return out, ((nxt or pg.get("next_id")) if pg.get("has_next") and d["items"] else None), num(pg.get("item_total")) or 0
