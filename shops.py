@@ -103,13 +103,14 @@ class Client:
     def __init__(self, name, rps=8.0, proxy="", timeout=20, log=print):
         self.name, self.rps, self.proxy, self.timeout, self.log = name, rps, proxy, timeout, log
         self.lock, self.local, self.next_at, self.rest_until, self.blocks = threading.Lock(), threading.local(), 0.0, 0.0, 0
+        self.factor, self.wave = 1.0, 0.0                      # factor: 1 = full speed; halves when the shop refuses, climbs back slowly
         self.stats = {"ok": 0, "errors": 0, "blocked": 0, "ms": 0, "last_error": "", "last_ok": 0}
 
     def _wait(self):
         with self.lock:
             now = time.time()
             at = max(now, self.next_at, self.rest_until)
-            self.next_at = at + 1.0 / max(0.1, self.rps)
+            self.next_at = at + 1.0 / max(0.1, self.rps * self.factor)
         if at > now:
             time.sleep(at - now)
 
@@ -117,13 +118,19 @@ class Client:
         with self.lock:
             s = self.stats
             if ok:
-                s["ok"] += 1; s["ms"] += int((time.time() - t0) * 1000); s["last_ok"] = time.time(); self.blocks = 0
+                s["ok"] += 1; s["ms"] += int((time.time() - t0) * 1000); s["last_ok"] = time.time(); self.factor = min(1.0, self.factor + 0.0005)
+                if t0 > self.wave + 5:
+                    self.blocks = 0
             else:
                 s["errors"] += 1; s["last_error"] = err
                 if blocked:
-                    s["blocked"] += 1; self.blocks += 1
-                    if self.blocks >= 5:                      # 5 refusals in a row: stop knocking for a while (30 s, 60 s ... 5 min)
-                        rest = min(300, 30 * (self.blocks - 4))
+                    s["blocked"] += 1
+                    if time.time() - self.wave < 2:           # many workers are refused at the same moment: that is one refusal, not two hundred
+                        return
+                    self.wave, self.factor = time.time(), max(0.02, self.factor / 2)
+                    self.blocks += 1
+                    if self.blocks >= 4:                      # still refused after slowing down: stop knocking for a while (30 s, 60 s ... 5 min)
+                        rest = min(300, 30 * (self.blocks - 3))
                         self.rest_until = max(self.rest_until, time.time() + rest)
 
     def call(self, method, url, body=None, headers=None, sdk="1.9.5-5", tries=2):
@@ -252,7 +259,7 @@ class Reliance:
 class JioMart:
     def __init__(self, client, places=None, save_place=None):
         self.c, self.places, self.save_place = client, places if places is not None else {}, save_place or (lambda p: None)
-        self.quick, self.lock = {}, threading.Lock()
+        self.quick, self.lock, self.gates = {}, threading.Lock(), {}
 
     def _head(self, place=None, polygons=None):
         h = {"Authorization": "Bearer " + (os.getenv("JIOMART_BEARER") or JM_BEARER)}
@@ -288,9 +295,12 @@ class JioMart:
     def stores(self, place, keep=1800):
         """The Quick stores that deliver to this place (kept for half an hour)."""
         with self.lock:
+            gate = self.gates.setdefault(place["pin"], threading.Lock())
+        with gate:                                            # many workers need the same pincode: only the first one asks
             m = self.quick.get(place["pin"])
-        if m and time.time() - m[0] < keep:
-            return m[1]
+            return m[1] if m and time.time() - m[0] < keep else self._stores(place)
+
+    def _stores(self, place):
         d = self._api("GET", "/logistics/v1.0/delivery-promise", place=place)
         out = []
         for s in (d or {}).get("items") or []:
@@ -433,7 +443,7 @@ def listing_rows(d, base, nxt):
         pr = x.get("price") or {}
         price = low(pr.get("effective"))
         if x.get("slug") and price:
-            out.append({"slug": x["slug"], "title": x.get("name") or x["slug"], "price": price, "mrp": low(pr.get("marked")) or None, "ok": x.get("sellable") is not False,
+            out.append({"slug": x["slug"], "title": x.get("name") or x["slug"], "price": price, "mrp": low(pr.get("marked")) or None, "ok": x.get("sellable") is not False and (x.get("_custom_json") or {}).get("transactable") is not False, "code": str(x.get("item_code") or ""),
                         "url": f"{base}/product/{x['slug']}", "image": next((m.get("url") for m in x.get("medias") or [] if m.get("url")), None)})
     pg = d.get("page") or {}
     return out, ((nxt or pg.get("next_id")) if pg.get("has_next") and d["items"] else None), num(pg.get("item_total")) or 0

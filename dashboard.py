@@ -21,20 +21,30 @@ PAGE = open(os.path.join(HERE, "dashboard.html"), encoding="utf-8").read()
 
 def overview(E):
     db = E.db
-    st = {k: dict(c.stats, rest=max(0, int(c.rest_until - time.time())), proxy=bool(c.proxy)) for k, c in E.clients.items()}
-    return {"paused": E.paused, "round": E.round, "shops": st, "up": int(time.time() - E.started), "names": T.SHOP,
+    st = {k: dict(c.stats, rest=max(0, int(c.rest_until - time.time())), proxy=bool(c.proxy), speed=round(c.rps * c.factor, 1), limit=c.rps) for k, c in E.clients.items()}
+    return {"phones": E.phones, "paused": E.paused, "round": E.round, "shops": st, "up": int(time.time() - E.started), "names": T.SHOP,
             "telegram": {w: all(T.tg_target(w)[:2]) for w in T.SHOP},
-            "n": {"products": db.one("SELECT COUNT(*) n FROM products")["n"], "active": db.one("SELECT COUNT(*) n FROM products WHERE active=1")["n"],
+            "n": {"products": db.one("SELECT COUNT(*) n FROM products WHERE auto=0")["n"], "phones": db.one("SELECT COUNT(*) n FROM products WHERE auto=1")["n"], "active": db.one("SELECT COUNT(*) n FROM products WHERE active=1")["n"],
                   "stock": db.one("SELECT COUNT(DISTINCT pid) n FROM state WHERE available=1")["n"], "alerts": db.one("SELECT COUNT(*) n FROM alerts WHERE at>?", time.time() - 86400)["n"],
                   "drops": db.one("SELECT COUNT(*) n FROM alerts WHERE kind='drop' AND at>?", time.time() - 86400)["n"], "quick": db.one("SELECT COUNT(DISTINCT id) n FROM quick")["n"],
                   "lists": db.one("SELECT COUNT(*) n FROM lists")["n"], "crawled": db.one("SELECT COUNT(DISTINCT slug) n FROM list_items")["n"]}}
 
 
-def products(E):
+def products(E, kind="own", q="", shop="", pick=""):
+    """kind=own: the person's products. kind=phones: the 5G tracker, 60 at a time, in stock first."""
+    cond, args = "auto=0", []
+    if kind == "phones":
+        cond, args = "auto=1 AND title LIKE ?" + (" AND shop=?" if shop in ("rd", "jm") else ""), [f"%{q}%"] + ([shop] if shop in ("rd", "jm") else [])
+        live = {r["pid"] for r in E.db.all("SELECT DISTINCT pid FROM state WHERE available=1")}
+        ps = sorted(E.products(cond, *args), key=lambda p: p["id"] not in live)[:60]
+    else:
+        ps = E.products(cond)
+    if pick and pick not in {p["id"] for p in ps}:
+        ps += E.products("id=?", pick)
     out, st, best = [], {}, {(b["pid"], b["way"]): b for b in E.db.all("SELECT * FROM best")}
-    for s in E.db.all("SELECT * FROM state ORDER BY available DESC, price"):
+    for s in E.db.all(f"SELECT * FROM state WHERE pid IN ({','.join('?' * len(ps))}) ORDER BY available DESC, price", *[p["id"] for p in ps]):
         st.setdefault((s["pid"], s["way"]), []).append(s)
-    for p in E.products():
+    for p in ps:
         ways = []
         for w in p["ways"]:
             rows = st.get((p["id"], w), [])
@@ -108,6 +118,17 @@ def action(E, a, b):
         return {"n": len(pins)}
     if a == "list_add":
         return {"id": E.add_list(b.get("url"))}
+    if a == "phones":
+        if not b.get("on"):
+            E.phones_on(None)
+            return {}
+        pins, bad = T.read_pins(b.get("pins"))
+        if bad:
+            raise ValueError("Not understood: " + ", ".join(bad[:5]))
+        errors = E.phones_on(pins)
+        if len(errors) == 2:
+            raise ValueError("; ".join(f"{k}: {v}" for k, v in errors.items()))
+        return {"note": "; ".join(f"{k}: {v}" for k, v in errors.items())}
     if a == "crawl":
         n = E.crawl("rd" if b.get("shop") == "rd" else "jm", list(b.get("urls") or [])[:600])
         return {"n": n}
@@ -150,7 +171,7 @@ def read(E, path, q):
     if path == "overview":
         return overview(E)
     if path == "products":
-        return products(E)
+        return products(E, g("kind", "own"), g("q"), g("shop"), g("pick"))
     if path == "history":
         return E.db.all("SELECT way, at, price FROM prices WHERE pid=? ORDER BY at", g("id"))[-1000:]
     if path == "where":

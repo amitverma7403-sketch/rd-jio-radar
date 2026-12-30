@@ -2,6 +2,7 @@
 tracker.py - the engine: checks stock and price, finds where a product is available, sends Telegram alerts.
 Run:  python3 tracker.py                      (tracker + bot + dashboard)
       python3 tracker.py test <link> [pin]    (one check, shows every step; sends nothing)
+      python3 tracker.py phones 110001,400001 (every 5G smartphone of both shops at up to 10 pincodes, full speed)
       python3 tracker.py crawltest            (tries the crawler on both shops; sends nothing)
 """
 import collections
@@ -46,15 +47,23 @@ SHOP = {"rd": "Reliance Digital", "jm": "JioMart", "jq": "JioMart Quick"}       
 # setting: (default, lowest, highest, label, hint)
 SETTINGS = {
     "cycle_s": (20, 5, 3600, "Check every (seconds)", "Pause between two rounds of all active products."),
-    "rps_rd": (6, 0.2, 50, "Reliance Digital speed", "Requests per second."),
-    "rps_jm": (6, 0.2, 50, "JioMart speed", "Requests per second, JioMart and Quick together."),
-    "workers": (12, 1, 100, "Workers", "Checks running at the same time."),
+    "rps_rd": (6, 0.2, 200, "Reliance Digital speed", "Requests per second."),
+    "rps_jm": (6, 0.2, 200, "JioMart speed", "Requests per second, JioMart and Quick together."),
+    "workers": (12, 1, 200, "Workers", "Checks running at the same time, for each shop."),
     "drop_pct": (1, 0, 90, "Price drop alert from (%)", "Smaller drops are saved but not sent."),
     "repeat_min": (0, 0, 1440, "Repeat stock alert (minutes)", "0 = one alert when it comes in stock. 5 = again every 5 minutes while it stays."),
     "list_min": (20, 3, 1440, "Crawl again every (minutes)", "Each category is read again this long after its last round."),
     "list_drop_pct": (5, 0, 90, "Crawler: price drop from (%)", "Alert for products found by the crawler."),
     "list_pages": (400, 1, 2000, "Pages per category", "Reliance has 20 products a page, JioMart 50, collections 12."),
 }
+
+
+def is_5g(title):
+    """A 5G smartphone? Most names say 5G; iPhones, Pixels and a few flagships are 5G without saying so."""
+    t = str(title or "")
+    if not re.search(r"\d\s?(GB|TB)\b", t, re.I) or re.search(r"\b(tab|tablet|i?pad|watch|laptop|router|case|cover|refurbished|renewed|pre-?owned)\b", t, re.I) or re.search(r"\b4G\b", t, re.I):
+        return False
+    return bool(re.search(r"\b5G\b", t, re.I) or re.search(r"iPhone\s*(1[2-9]|[2-9]\d|Air)|Pixel\s*([6-9]|[1-9]\d)|Galaxy\s*(S2[1-9]|S[3-9]\d|Z\s*(Fold|Flip))|OnePlus\s*(1\d|Open)|Nothing Phone", t, re.I))
 
 
 def now_str(t=None):
@@ -125,6 +134,10 @@ class DB:
         for col in ("done INT DEFAULT 0", "total INT DEFAULT 0", "tried REAL"):
             if col.split()[0] not in have:
                 self.run("ALTER TABLE lists ADD COLUMN " + col)
+        for table, col in (("products", "auto INT DEFAULT 0"), ("list_items", "code TEXT"), ("list_items", "ok INT DEFAULT 1")):
+            if col.split()[0] not in {r["name"] for r in self.all(f"PRAGMA table_info({table})")}:
+                self.run(f"ALTER TABLE {table} ADD COLUMN {col}")
+        self.run("CREATE INDEX IF NOT EXISTS ix_items ON list_items(slug)")
 
     def run(self, q, *a):
         with self.lock, self.c:
@@ -152,6 +165,7 @@ class Engine:
         self.rd, self.jm = shops.Reliance(rd), shops.JioMart(jm, places, lambda p: self.db.run("INSERT OR REPLACE INTO places VALUES(?,?)", p["pin"], json.dumps(p)))
         self.stop_scan, self.scan_lock, self.add_lock, self.rd_info = set(), threading.Lock(), threading.Lock(), {}
         self.gates, self.told, self.wake_lists, self.busy = {}, {}, threading.Event(), {}
+        self.pools, self.phones = {}, json.loads((self.db.one("SELECT v FROM settings WHERE k='phones'") or {"v": "null"})["v"])      # phones: the pincodes of the 5G tracker, or None
         self.crawling = (self.db.one("SELECT v FROM settings WHERE k='crawling'") or {}).get("v") != "0"
         self.started, self.round = time.time(), {}
         self.outbox, self.wake, self._seen_quick = collections.deque(), threading.Event(), set()
@@ -180,14 +194,75 @@ class Engine:
         self.wake.set()
 
     # ---- products
-    def product(self, pid):
-        p = self.db.one("SELECT * FROM products WHERE id=?", str(pid or "").strip().upper())
+    @staticmethod
+    def _p(p):
         if p:
             p["pins"], p["ways"], p["extra"] = json.loads(p["pins"]), p["ways"].split(","), json.loads(p["extra"] or "{}")
         return p
 
-    def products(self):
-        return [self.product(r["id"]) for r in self.db.all("SELECT id FROM products ORDER BY created DESC")]
+    def product(self, pid):
+        return self._p(self.db.one("SELECT * FROM products WHERE id=?", str(pid or "").strip().upper()))
+
+    def products(self, where="1", *a):
+        return [self._p(p) for p in self.db.all(f"SELECT * FROM products WHERE {where} ORDER BY created DESC, id DESC", *a)]
+
+    def next_id(self, shop):
+        pre = "RD" if shop == "rd" else "JM"
+        return f"{pre}{(self.db.one('SELECT MAX(CAST(SUBSTR(id,3) AS INT)) n FROM products WHERE id LIKE ?', pre + '%')['n'] or 0) + 1:03d}"
+
+    # ---- every 5G smartphone of both shops, at up to 10 pincodes
+    def phones_on(self, pins):
+        """pins = up to 10 pincodes to start (or change) it, None to stop."""
+        if pins is not None and not 1 <= len(pins) <= 10:
+            raise ValueError(f"Give 1 to 10 pincodes (you gave {len(pins)}).")
+        self.phones = pins
+        self.db.run("INSERT OR REPLACE INTO settings VALUES('phones',?)", json.dumps(pins))
+        if pins is None:
+            self.db.run("UPDATE products SET active=0 WHERE auto=1")
+            log("[5G] tracking stopped")
+            return {}
+        self.db.run("UPDATE products SET active=1, pins=? WHERE auto=1", json.dumps(pins))
+        self.db.run(f"DELETE FROM state WHERE pid IN (SELECT id FROM products WHERE auto=1) AND pin NOT IN ({','.join('?' * len(pins))})", *pins)
+        errors = {}
+        for shop in ("rd", "jm"):
+            try:
+                cats = [c for c in self.categories(shop) if re.search(r"^smart ?phones?$|^mobiles$|^mobiles & tablets$", c["name"], re.I)]
+                best = next((c for w in ("smart", "mobiles$", "mobiles &") for c in cats if re.match(w, c["name"], re.I)), None)
+                if not best:
+                    raise ShopError("no smartphone category in its list")
+                if not self.crawl(shop, [best["url"]]):
+                    self.db.run("UPDATE lists SET active=1, error=NULL, checked=CASE WHEN checked IS NULL THEN NULL ELSE 1 END WHERE url=?", best["url"])
+                    self.sync_phones(shop)
+            except ShopError as e:
+                errors[SHOP[shop]] = str(e)
+                log(f"[5G] {SHOP[shop]}: {e}")
+        if not self.crawling:
+            self.crawl_on(True)
+        self.wake_lists.set()
+        self.wake.set()
+        return errors
+
+    # JioMart phones are asked once per pincode: that answer already says whether a Quick store or the courier delivers
+    def is_phone_list(self, L):
+        return bool(self.phones and re.search(r"category=(smart-?phones?|mobiles|mobiles-tablets|smartphones-l3)$", L["url"]))
+
+    def sync_phones(self, shop):
+        """New 5G phones found by the crawler join the tracker."""
+        if not self.phones:
+            return 0
+        have, n = {r["slug"] for r in self.db.all("SELECT slug FROM products WHERE shop=?", shop)}, 0
+        for r in self.db.all("SELECT i.*, l.url lurl FROM list_items i JOIN lists l ON l.id=i.list WHERE l.shop=?", shop):
+            if r["slug"] in have or not self.is_phone_list({"url": r["lurl"]}) or not is_5g(r["title"]) or (shop == "rd" and not r["code"]):
+                continue
+            have.add(r["slug"])
+            with self.add_lock:
+                self.db.run("INSERT OR IGNORE INTO products(id,shop,slug,url,title,image,aff,extra,ways,pins,active,auto,created) VALUES(?,?,?,?,?,?,NULL,?,?,?,1,1,?)", self.next_id(shop), shop, r["slug"], r["url"], r["title"], r["image"],
+                            json.dumps({"article": r["code"], "size": "OS"}), shop, json.dumps(self.phones), time.time())
+            n += 1
+        if n:
+            log(f"[5G] {SHOP[shop]}: {n} new phones are tracked now")
+            self.wake.set()
+        return n
 
     def add(self, text):
         """-> (product, is it new). The shop is asked first, so a wrong link is never saved."""
@@ -197,15 +272,14 @@ class Engine:
         with self.add_lock:
             old = self.db.one("SELECT id FROM products WHERE shop=? AND slug=?", k["shop"], k["slug"])
             if old:
+                self.db.run("UPDATE products SET auto=0, aff=COALESCE(aff,?) WHERE id=?", affiliate(k["url"]), old["id"])      # a 5G-tracker phone the person adds becomes their own product
                 return self.product(old["id"]), False
             info = (self.rd if k["shop"] == "rd" else self.jm).info(k["slug"])
             if info is None:
                 raise ValueError(f"{SHOP[k['shop']]} has no such product. Open it on the site and copy the link again.")
             if k["shop"] == "rd" and not info["article"]:
                 raise ValueError("Reliance Digital gave no article number for this product, so its stock can't be checked.")
-            pre = "RD" if k["shop"] == "rd" else "JM"
-            n = max([int(r["id"][2:]) for r in self.db.all("SELECT id FROM products WHERE id LIKE ?", pre + "%")] + [0]) + 1
-            pid = f"{pre}{n:03d}"
+            pid = self.next_id(k["shop"])
             pins, _ = read_pins(env("DEFAULT_PINCODES", "125001"))
             self.db.run("INSERT INTO products(id,shop,slug,url,title,image,aff,extra,ways,pins,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)", pid, k["shop"], k["slug"], k["url"],
                         clean_title(info["title"] or k["slug"].replace("-", " ").title()), info["image"], affiliate(k["url"]), json.dumps({x: info.get(x) for x in ("article", "size")}),
@@ -266,7 +340,8 @@ class Engine:
         if way == "rd":
             out = {}
             for p in ps:
-                i = self.rd_product(p)
+                m = self.db.one("SELECT price, mrp, ok FROM list_items WHERE slug=? ORDER BY seen DESC LIMIT 1", p["slug"]) if p["auto"] else None
+                i = {"article": p["extra"].get("article"), "price": m["price"], "mrp": m["mrp"], "buy": bool(m["ok"])} if m else self.rd_product(p)      # 5G tracker: the crawl already has the price
                 r = self.rd.stock(i["article"] or p["extra"].get("article"), pin)
                 r.update(price=i["price"], mrp=i["mrp"], available=r["available"] and i["buy"])
                 out[p["id"]] = r
@@ -287,7 +362,17 @@ class Engine:
                 self._seen_quick.add((s["id"], s["dept"]))
                 self.db.run("INSERT OR REPLACE INTO quick VALUES(?,?,?,?,?,?,?,?,?,?)", s["id"], s["dept"] or "", s["name"], s["city"], s["pin"], s["lat"], s["lon"], s["open"], s["close"], time.time())
 
-    def check(self, ps, workers=None):
+    def pool(self, shop):
+        """Workers stay alive between rounds, so their connections to the shop stay open."""
+        n = int(self.get("workers"))
+        if self.pools.get(shop, (0,))[0] != n:
+            old = self.pools.get(shop)
+            self.pools[shop] = (n, ThreadPoolExecutor(n, thread_name_prefix=shop))
+            if old:
+                old[1].shutdown(wait=False)
+        return self.pools[shop][1]
+
+    def check(self, ps):
         """One round. Every pincode is one job; JioMart takes 10 products in one call. Alerts go out after the round, one per product."""
         jobs, fresh = [], collections.defaultdict(list)
         by = collections.defaultdict(list)
@@ -318,11 +403,12 @@ class Engine:
             with lock:
                 for p in group:
                     fresh[(p["id"], w)].append((pin, got.get(p["id"])))
-        with ThreadPoolExecutor(int(workers or self.get("workers"))) as ex:
-            list(ex.map(one, jobs))
+        if jobs:
+            list(self.pool(ps[0]["shop"]).map(one, jobs))
+        now_ps = {p["id"]: p for p in self.products("shop=?", ps[0]["shop"])} if ps else {}
         for p in ps:
             self.db.run("UPDATE products SET checked=?, error=? WHERE id=?", time.time(), bad.get(p["id"]), p["id"])
-            q = self.product(p["id"])
+            q = now_ps.get(p["id"])
             for w in p["ways"]:
                 if q and fresh.get((p["id"], w)):
                     self.settle(q, w, fresh[(p["id"], w)])
@@ -330,7 +416,9 @@ class Engine:
 
     def settle(self, p, w, rows):
         """Saves one product's new answers and decides which alerts to send."""
-        now, back, repeat = time.time(), [], self.get("repeat_min") * 60
+        now, back, repeat, auto = time.time(), [], self.get("repeat_min") * 60 * (not p["auto"]), p["auto"]
+        # 5G tracker (hundreds of phones): the first answers are saved silently, and "in stock" is sent only when the phone was sold out at ALL its pincodes
+        quiet = auto and (not self.db.one("SELECT 1 FROM state WHERE pid=? AND way=?", p["id"], w) or bool(self.db.one("SELECT 1 FROM state WHERE pid=? AND way=? AND available=1", p["id"], w)))
         for pin, r in rows:
             old = self.db.one("SELECT * FROM state WHERE pid=? AND way=? AND pin=?", p["id"], w, pin)
             r = r or shops.row(delivery="No Quick store here")
@@ -340,7 +428,7 @@ class Engine:
                 continue
             if not old or bool(old["available"]) != ok:
                 since = now
-            if ok and p["active"] and (not old or not old["available"] or (repeat and now - (sent or 0) >= repeat)):
+            if ok and p["active"] and not quiet and (old or not auto) and (not old or not old["available"] or (repeat and now - (sent or 0) >= repeat)):
                 back.append((pin, r))
                 sent = now
             self.db.run("INSERT OR REPLACE INTO state VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", p["id"], w, pin, int(ok), r["price"] or (old or {}).get("price"), r["mrp"] or (old or {}).get("mrp"), r["qty"], r["delivery"], r["store_name"] or r["store"], since, now, miss, sent)
@@ -357,7 +445,7 @@ class Engine:
             base, low, low_at, hit = (b["base"], b["low"], b["low_at"], b["hit"]) if b else (price, price, now, 0)
             if known > base:
                 base = known
-            elif price < base and (base - price) / base * 100 >= self.get("drop_pct"):
+            elif price < base and (base - price) / base * 100 >= self.get("list_drop_pct" if auto else "drop_pct"):
                 drop, base = (base, price, low, low_at), price
             at_target = bool(p["target"] and price <= p["target"])
             new_hit = at_target and not hit
@@ -391,7 +479,10 @@ class Engine:
             t.append(f"📍 {e(place_name(r['pin']))}" + (f" · {inr(r['price'])}" if r["price"] and r["price"] != price else "") + (f" · {r['qty']} left" if r["qty"] and w != "rd" else "") + (f"\n🚚 {e(r['delivery'])}" if r["delivery"] else ""))
         if len(rows) > 15:
             t.append(f"… and {len(rows) - 15} more pincodes")
-        t += ["", f"🔗 {e(p['aff'] or p['url'])}"]
+        if not p["aff"]:
+            p["aff"] = affiliate(p["url"])
+            self.db.run("UPDATE products SET aff=? WHERE id=?", p["aff"], p["id"])
+        t += ["", f"🔗 {e(p['aff'])}"]
         self.push(kind, p["id"], w, p["title"], "\n".join(t), p["url"])
 
     def push(self, kind, pid, w, title, text, url):
@@ -532,9 +623,9 @@ class Engine:
                     if r["ok"]:
                         drops.append((r, base, low))
                     base = r["price"]
-                save.append((L["id"], r["slug"], clean_title(r["title"]), r["url"], r["image"], r["price"], r["mrp"], base, min(low, r["price"]), prev, changed, now))
+                save.append((L["id"], r["slug"], clean_title(r["title"]), r["url"], r["image"], r["price"], r["mrp"], base, min(low, r["price"]), prev, changed, now, r.get("code"), int(r["ok"])))
             with self.db.lock, self.db.c:
-                self.db.c.executemany("INSERT OR REPLACE INTO list_items VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", save)
+                self.db.c.executemany("INSERT OR REPLACE INTO list_items(list,slug,title,url,image,price,mrp,base,low,prev,changed,seen,code,ok) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", save)
                 self.db.c.execute("UPDATE lists SET done=?, total=? WHERE id=?", (len(seen), max(total, len(seen)), L["id"]))
             if not page or not new:                           # a page with nothing new = the end (or the shop repeats itself)
                 ended = True
@@ -543,6 +634,8 @@ class Engine:
             ended = True
         if ended:
             self.db.run("UPDATE lists SET checked=?, tried=?, items=?, error=? WHERE id=?", time.time(), time.time(), len(seen), None if seen else "the shop returned no products", L["id"])
+        if self.is_phone_list(L):
+            self.sync_phones(L["shop"])
         drops.sort(key=lambda d: (d[0]["price"] - d[1]) / d[1])
         fresh = []
         for d in ([] if first else drops):                    # the same product can be in two lists, or be tracked on its own: one alert only
@@ -564,7 +657,7 @@ class Engine:
     def loop(self, shop):
         while True:
             self.wake.clear()
-            t0, ps = time.time(), [p for p in self.products() if p["active"] and p["shop"] == shop]
+            t0, ps = time.time(), self.products("active=1 AND shop=?", shop)
             if ps and not self.paused:
                 try:
                     n, bad = self.check(ps)
@@ -578,7 +671,7 @@ class Engine:
         """New categories first, then the one waiting longest. After a failure a category rests 5 minutes."""
         now = time.time()
         for L in self.db.all("SELECT * FROM lists WHERE active=1 AND shop=? ORDER BY checked IS NOT NULL, checked, id", shop):
-            if (not L["checked"] or now - L["checked"] >= self.get("list_min") * 60) and (not L["error"] or now - (L["tried"] or 0) >= 300):
+            if (not L["checked"] or now - L["checked"] >= (min(3, self.get("list_min")) if self.is_phone_list(L) else self.get("list_min")) * 60) and (not L["error"] or now - (L["tried"] or 0) >= 300):
                 return L
 
     def list_loop(self, shop):
@@ -744,7 +837,7 @@ class Bot(threading.Thread):
         if cmd in ("/start", "/help"):
             return self.say(chat, HELP)
         if cmd in ("/list", "/product", "/products", "/active"):
-            ps = [p for p in E.products() if cmd != "/active" or p["active"]]
+            ps = [p for p in E.products("auto=0") if cmd != "/active" or p["active"]]
             return self.say(chat, "\n\n".join(f"{'🟢' if p['active'] else '⚪'} <code>{p['id']}</code> {html.escape(p['title'])}\n📍 {len(p['pins'])} pincodes · {', '.join(SHOP[x] for x in p['ways'])}" for p in ps) or "📭 Nothing here yet. Send a product link.")
         if cmd == "/crawl":
             shop = {"rd": "rd", "reliance": "rd", "jm": "jm", "jiomart": "jm"}.get(a[0].lower()) if a else None
@@ -848,8 +941,16 @@ def crawltest():
             print(f"FAILED  {SHOP[shop]}: {type(e).__name__} {e}")
 
 
-def main():
+def main(phones=None):
     E = Engine()
+    if phones:
+        pins, bad = read_pins(phones.replace(" ", ","))
+        if bad or not 1 <= len(pins) <= 10:
+            return print(f"Give 1 to 10 pincodes, separated by commas (understood: {len(pins)}" + (f", not understood: {', '.join(bad)}" if bad else "") + ").")
+        for k, v in (("rps_rd", 200), ("rps_jm", 200), ("workers", 200)):
+            E.set(k, v)
+        print("Reading the phone categories ...")
+        E.phones_on(pins)
     log(f"Jio Radar started | products {len(E.products())} | places {len(LOCATIONS):,} | proxy RD {'on' if E.clients['rd'].proxy else 'off'}, JioMart {'on' if E.clients['jm'].proxy else 'off'}")
     for w in ("rd", "jm"):
         if not all(tg_target(w)[:2]):
@@ -865,6 +966,8 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[1] == "test":
         test(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "110025")
+    elif len(sys.argv) > 2 and sys.argv[1] == "phones":
+        main(" ".join(sys.argv[2:]))
     elif sys.argv[1:] == ["crawltest"]:
         crawltest()
     else:
