@@ -7,6 +7,7 @@ Run:  python3 tracker.py                      (tracker + bot + dashboard)
 """
 import collections
 import datetime
+import hashlib
 import html
 import json
 import os
@@ -64,6 +65,11 @@ def is_5g(title):
     if not re.search(r"\d\s?(GB|TB)\b", t, re.I) or re.search(r"\b(tab|tablet|i?pad|watch|laptop|router|case|cover|refurbished|renewed|pre-?owned)\b", t, re.I) or re.search(r"\b4G\b", t, re.I):
         return False
     return bool(re.search(r"\b5G\b", t, re.I) or re.search(r"iPhone\s*(1[2-9]|[2-9]\d|Air)|Pixel\s*([6-9]|[1-9]\d)|Galaxy\s*(S2[1-9]|S[3-9]\d|Z\s*(Fold|Flip))|OnePlus\s*(1\d|Open)|Nothing Phone", t, re.I))
+
+
+def pid(url):
+    """A short name for a proxy, so its address never has to travel to the page and back."""
+    return hashlib.sha256(url.encode()).hexdigest()[:12]
 
 
 def now_str(t=None):
@@ -161,10 +167,21 @@ class Engine:
         rd = shops.Client("rd", proxy=env("RELIANCE_PROXY") or env("PROXY"), log=log)
         jm = shops.Client("jm", proxy=env("JIOMART_PROXY") or env("PROXY"), log=log)
         self.clients = {"rd": rd, "jm": jm}
+        self.px = json.loads((self.db.one("SELECT v FROM settings WHERE k='proxies'") or {"v": "null"})["v"]) or {}
+        for k, name in (("rd", "RELIANCE_PROXY"), ("jm", "JIOMART_PROXY")):          # .env is only the starting point; the Proxy page wins once it was used
+            if k not in self.px:
+                try:
+                    url = shops.read_proxy(env(name) or env("PROXY")) if env(name) or env("PROXY") else ""
+                except ValueError:
+                    url = ""
+                    log(f"[proxy] the proxy in .env for {SHOP[k]} is not readable")
+                self.px[k] = {"on": bool(url), "list": [url] if url else []}
+            self.clients[k].set_proxies(self.px[k]["list"] if self.px[k]["on"] else [])
         places = {r["pin"]: json.loads(r["data"]) for r in self.db.all("SELECT * FROM places")}
         self.rd, self.jm = shops.Reliance(rd), shops.JioMart(jm, places, lambda p: self.db.run("INSERT OR REPLACE INTO places VALUES(?,?)", p["pin"], json.dumps(p)))
         self.stop_scan, self.scan_lock, self.add_lock, self.rd_info = set(), threading.Lock(), threading.Lock(), {}
         self.gates, self.told, self.wake_lists, self.busy = {}, {}, threading.Event(), {}
+        self.tested = {"rd": {}, "jm": {}}
         self.pools, self.phones = {}, json.loads((self.db.one("SELECT v FROM settings WHERE k='phones'") or {"v": "null"})["v"])      # phones: the pincodes of the 5G tracker, or None
         self.crawling = (self.db.one("SELECT v FROM settings WHERE k='crawling'") or {}).get("v") != "0"
         self.started, self.round = time.time(), {}
@@ -192,6 +209,74 @@ class Engine:
         self.db.run("INSERT OR REPLACE INTO settings VALUES('paused',?)", "1" if on else "0")
         log("tracking " + ("paused" if on else "running"))
         self.wake.set()
+
+    # ---- proxies
+    def save_proxies(self, shop):
+        x = self.px[shop]
+        self.db.run("INSERT OR REPLACE INTO settings VALUES('proxies',?)", json.dumps(self.px))
+        self.clients[shop].set_proxies(x["list"] if x["on"] else [])
+        log(f"[proxy] {SHOP[shop]}: " + (f"on, {len(x['list'])} in the list" if x["on"] else "off"))
+        self.wake.set()
+        self.wake_lists.set()
+
+    def proxy_add(self, text, who):
+        """-> how many were added. Nothing is saved when a line can't be read."""
+        urls, bad = [], []
+        for n, line in enumerate(str(text or "").splitlines(), 1):
+            if line.strip():
+                try:
+                    urls.append(shops.read_proxy(line))
+                except ValueError:
+                    bad.append(str(n))
+        if bad:
+            raise ValueError(f"Line {', '.join(bad[:8])} is not a proxy. Use http://user:password@host:port or host:port:user:password.")
+        if not urls:
+            raise ValueError("Paste at least one proxy.")
+        n = 0
+        for shop in who:
+            x = self.px[shop]
+            new = [u for u in dict.fromkeys(urls) if u not in x["list"]]
+            if len(x["list"]) + len(new) > 1000:
+                raise ValueError("At most 1,000 proxies per shop.")
+            n += len(new)
+            x["list"], x["on"] = x["list"] + new, True
+            self.save_proxies(shop)
+        return n
+
+    def proxy_test(self, shop):
+        """Every proxy of a shop (the first 50): its address on the internet, and one normal question to the shop."""
+        def one(u):
+            out, t0 = {"id": pid(u)}, time.time()
+            try:
+                r = shops.cffi.get("https://api.ipify.org?format=json", proxies={"http": u, "https": u}, timeout=15)
+                out["ip"] = str(r.json().get("ip"))[:45]
+            except Exception as e:
+                out["error"] = "wrong user name or password" if "407" in str(e) else "no connection (" + type(e).__name__ + ")"
+                return out
+            c = shops.Client("test", proxy=u, timeout=15)
+            t0 = time.time()
+            try:
+                api = shops.Reliance(c) if shop == "rd" else shops.JioMart(c)
+                if shop == "rd":
+                    c.call("GET", f"{shops.RD}/api/service/application/logistics/v1.0/pincode/110001", headers=api._auth(), tries=1)
+                else:
+                    c.call("GET", f"{shops.JM}/api/service/application/logistics/v1.0/pincode/110001", headers=api._head(), sdk="1.10.3-89", tries=1)
+                out["ms"] = int((time.time() - t0) * 1000)
+            except ShopError as e:
+                out["error"] = f"works, but {SHOP[shop]} answers {e}"
+            return out
+        urls = self.px[shop]["list"][:50]
+        if not urls:
+            raise ValueError("Add a proxy first.")
+        with ThreadPoolExecutor(10) as ex:
+            res = list(ex.map(one, urls))
+        self.tested[shop] = {r["id"]: r for r in res}
+        good = {r["id"] for r in res if not r.get("error")}
+        with self.clients[shop].lock:
+            for p in self.clients[shop].plist:
+                if pid(p["url"]) in good:
+                    p["rest"], p["row"] = 0.0, 0
+        return len(good), len(res)
 
     # ---- products
     @staticmethod
@@ -913,7 +998,7 @@ def test(link, pin):
     else:
         steps = [("product", lambda: box.setdefault("i", shop.info(k["slug"]))), (f"place of {pin}", lambda: shop.place(pin)), ("Quick stores there", lambda: [(s["name"], s["eta"]) for s in shop.stores(shop.place(pin))]),
                  ("JioMart", lambda: shop.prices([(k["slug"], box["i"]["size"])], pin, False)), ("JioMart Quick", lambda: shop.prices([(k["slug"], box["i"]["size"])], pin, True) or "no Quick store at this pincode")]
-    print("proxy:", "on" if E.clients[k["shop"]].proxy else "off")
+    print("proxy:", "on" if E.clients[k["shop"]].proxy else "off", "(.env only; proxies from the dashboard are not used in this test)")
     for name, fn in steps:
         try:
             print(f"OK      {name}: {fn()}")

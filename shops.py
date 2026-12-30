@@ -97,14 +97,81 @@ def parse_link(text):
     return None
 
 
+def read_proxy(line):
+    """http://user:pass@host:port, socks5://..., user:pass@host:port, host:port or host:port:user:pass -> one full address. ValueError if it is none of them."""
+    t = str(line or "").strip()
+    m = re.match(r"^(https?|socks5h?|socks4)://", t, re.I)
+    scheme, rest = (m.group(1).lower(), t[m.end():]) if m else ("http", t)
+    rest = rest.rstrip("/")
+    if re.match(r"[A-Za-z0-9.\-]+:\d{1,5}:[^:@]+:.", rest):
+        host, port, user, pw = rest.split(":", 3)
+        login, addr = f"{user}:{pw}", f"{host}:{port}"
+    else:
+        login, _, addr = rest.rpartition("@")
+    a = re.fullmatch(r"([A-Za-z0-9.\-]+):(\d{1,5})", addr)
+    if not a or not 0 < int(a.group(2)) < 65536 or re.search(r"\s", rest):
+        raise ValueError
+    if login:
+        user, _, pw = login.partition(":")
+        login = quote(unquote(user), safe="") + ":" + quote(unquote(pw), safe="") + "@"
+    return f"{scheme}://{login}{addr}"
+
+
+def proxy_label(p):
+    """What may be shown on a page: never the password."""
+    login, _, addr = p.split("://", 1)[1].rpartition("@")
+    user = unquote(login.split(":")[0])
+    return f"{p.split('://')[0]}://{user[:4] + '…@' if user else ''}{addr}"
+
+
 class Client:
     """Shared by both shops: one connection per worker thread, one speed limit per shop, a short rest after a block."""
 
     def __init__(self, name, rps=8.0, proxy="", timeout=20, log=print):
-        self.name, self.rps, self.proxy, self.timeout, self.log = name, rps, proxy, timeout, log
+        self.name, self.rps, self.timeout, self.log = name, rps, timeout, log
+        self.plist, self.turn = [], 0
         self.lock, self.local, self.next_at, self.rest_until, self.blocks = threading.Lock(), threading.local(), 0.0, 0.0, 0
         self.factor, self.wave = 1.0, 0.0                      # factor: 1 = full speed; halves when the shop refuses, climbs back slowly
         self.stats = {"ok": 0, "errors": 0, "blocked": 0, "ms": 0, "last_error": "", "last_ok": 0}
+        self.set_proxies([proxy] if proxy else [])
+
+    @property
+    def proxy(self):
+        return self.plist[0]["url"] if self.plist else ""
+
+    def set_proxies(self, urls):
+        """The new list counts from the next request on. Speed and rest start fresh, because the shop now sees another address."""
+        with self.lock:
+            old = {p["url"]: p for p in self.plist}
+            self.plist = [old.get(u) or {"url": u, "ok": 0, "bad": 0, "row": 0, "rest": 0.0, "error": ""} for u in urls]
+            self.factor, self.rest_until, self.blocks, self.next_at = 1.0, 0.0, 0, 0.0
+
+    def _pick(self):
+        """This worker's proxy: it keeps the same one while it works, else takes the next that is not resting. None = no proxy is used.
+        When all of them rest, the one that is ready first is taken: never the computer's own address."""
+        with self.lock:
+            mine, now = getattr(self.local, "p", None), time.time()
+            if not self.plist:
+                return None
+            if mine is not None and mine["rest"] <= now and any(mine is p for p in self.plist):
+                return mine
+            for _ in self.plist:
+                self.turn += 1
+                p = self.plist[self.turn % len(self.plist)]
+                if p["rest"] <= now:
+                    return p
+            return min(self.plist, key=lambda p: p["rest"])
+
+    def _proxy_result(self, p, err=""):
+        if p is None:
+            return
+        with self.lock:
+            if not err:
+                p["ok"] += 1; p["row"] = 0
+            else:
+                p["bad"] += 1; p["row"] += 1; p["error"] = err
+                if p["row"] >= 3:                             # three failures in a row: this one rests, the others go on
+                    p["rest"] = time.time() + 60
 
     def _wait(self):
         with self.lock:
@@ -143,20 +210,22 @@ class Client:
                  "x-currency-code": "INR", **fp_headers(method, url, text, sdk), **(headers or {})}
             if text:
                 h["Content-Type"] = "application/json"
-            t0 = time.time()
+            t0, px = time.time(), self._pick()
             s = getattr(self.local, "s", None)
-            if s is None or self.local.proxy != self.proxy:
+            if s is None or self.local.p is not px:
                 s = self.local.s = cffi.Session(impersonate="chrome")
-                self.local.proxy = self.proxy
+                self.local.p = px
             try:
-                r = s.request(method, url, data=text or None, headers=h, timeout=self.timeout, proxies={"http": self.proxy, "https": self.proxy} if self.proxy else None)
+                r = s.request(method, url, data=text or None, headers=h, timeout=self.timeout, proxies={"http": px["url"], "https": px["url"]} if px else None)
             except Exception as e:
                 self.local.s = None
                 err = f"network: {type(e).__name__}"
+                self._proxy_result(px, "wrong user name or password" if "407" in str(e) else type(e).__name__)
                 self._count(False, t0, err)
                 if n + 1 < tries:
                     continue
                 raise ShopError(err)
+            self._proxy_result(px, f"HTTP {r.status_code}" if r.status_code in (403, 407, 429) else "")
             if r.status_code == 404:
                 self._count(True, t0)
                 return None

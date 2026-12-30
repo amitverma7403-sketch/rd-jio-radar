@@ -118,6 +118,28 @@ def action(E, a, b):
         return {"n": len(pins)}
     if a == "list_add":
         return {"id": E.add_list(b.get("url"))}
+    if a == "proxy_add":
+        who = [k for k in ("rd", "jm") if b.get("shop") in (k, "both")]
+        return {"n": E.proxy_add(b.get("text"), who)}
+    if a in ("proxy_on", "proxy_del", "proxy_test"):
+        k = "rd" if b.get("shop") == "rd" else "jm"
+        if a == "proxy_test":
+            good, n = E.proxy_test(k)
+            return {"good": good, "n": n}
+        x = E.px[k]
+        if a == "proxy_on":
+            if b.get("on") and not x["list"]:
+                raise ValueError("Add a proxy first.")
+            x["on"] = bool(b.get("on"))
+        elif b.get("id") == "failed":
+            x["list"] = [u for u in x["list"] if not (E.tested[k].get(T.pid(u)) or {}).get("error")]
+        elif b.get("id") == "all":
+            x["list"] = []
+        else:
+            x["list"] = [u for u in x["list"] if T.pid(u) != b.get("id")]
+        x["on"] = x["on"] and bool(x["list"])
+        E.save_proxies(k)
+        return {}
     if a == "phones":
         if not b.get("on"):
             E.phones_on(None)
@@ -183,6 +205,13 @@ def read(E, path, q):
     if path == "lists":
         return {"on": E.crawling, "busy": list(E.busy.values()), "lists": E.db.all("SELECT * FROM lists ORDER BY id DESC"),
                 "drops": E.db.all("SELECT i.*, l.shop, l.name FROM list_items i JOIN lists l ON l.id=i.list WHERE i.prev IS NOT NULL AND i.price<i.prev ORDER BY i.changed DESC LIMIT 200")}
+    if path == "proxy":
+        out, now = {}, time.time()
+        for k, x in E.px.items():
+            live = {p["url"]: p for p in list(E.clients[k].plist)}
+            out[k] = {"on": x["on"], "rows": [{"id": T.pid(u), "label": T.shops.proxy_label(u), "ok": live.get(u, {}).get("ok", 0), "bad": live.get(u, {}).get("bad", 0), "error": live.get(u, {}).get("error", ""),
+                                               "rest": max(0, int(live.get(u, {}).get("rest", 0) - now)), "test": E.tested[k].get(T.pid(u))} for u in x["list"]]}
+        return out
     if path == "cats":
         shop, have = "rd" if g("shop") == "rd" else "jm", {r["url"] for r in E.db.all("SELECT url FROM lists")}
         try:
