@@ -1,0 +1,241 @@
+"""
+dashboard.py - the private web dashboard. Started by tracker.py (same process), so it shows the live state.
+Login: DASH_PASSWORD in .env. Without a password it only opens on this computer (127.0.0.1).
+"""
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+import tracker as T
+from shops import LOCATIONS, ShopError
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PAGE = open(os.path.join(HERE, "dashboard.html"), encoding="utf-8").read()
+
+
+def overview(E):
+    db = E.db
+    st = {k: dict(c.stats, rest=max(0, int(c.rest_until - time.time())), proxy=bool(c.proxy)) for k, c in E.clients.items()}
+    return {"paused": E.paused, "round": E.round, "shops": st, "up": int(time.time() - E.started), "names": T.SHOP,
+            "telegram": {w: all(T.tg_target(w)[:2]) for w in T.SHOP},
+            "n": {"products": db.one("SELECT COUNT(*) n FROM products")["n"], "active": db.one("SELECT COUNT(*) n FROM products WHERE active=1")["n"],
+                  "stock": db.one("SELECT COUNT(DISTINCT pid) n FROM state WHERE available=1")["n"], "alerts": db.one("SELECT COUNT(*) n FROM alerts WHERE at>?", time.time() - 86400)["n"],
+                  "drops": db.one("SELECT COUNT(*) n FROM alerts WHERE kind='drop' AND at>?", time.time() - 86400)["n"], "quick": db.one("SELECT COUNT(DISTINCT id) n FROM quick")["n"],
+                  "lists": db.one("SELECT COUNT(*) n FROM lists")["n"]}}
+
+
+def products(E):
+    out, st, best = [], {}, {(b["pid"], b["way"]): b for b in E.db.all("SELECT * FROM best")}
+    for s in E.db.all("SELECT * FROM state ORDER BY available DESC, price"):
+        st.setdefault((s["pid"], s["way"]), []).append(s)
+    for p in E.products():
+        ways = []
+        for w in p["ways"]:
+            rows = st.get((p["id"], w), [])
+            live = [r for r in rows if r["available"]]
+            b = best.get((p["id"], w)) or {}
+            prices = [r["price"] for r in (live or rows) if r["price"]]
+            ways.append({"way": w, "live": len(live), "of": len(rows), "price": min(prices, default=None), "mrp": next((r["mrp"] for r in rows if r["mrp"]), None), "low": b.get("low"), "low_at": b.get("low_at"),
+                         "rows": [{"pin": r["pin"], "name": T.place_name(r["pin"]), "ok": r["available"], "price": r["price"], "qty": r["qty"] if w != "rd" else None, "when": r["delivery"], "store": r["store"], "since": r["since"], "at": r["checked"]} for r in rows[:200]]})
+        out.append({k: p[k] for k in ("id", "shop", "title", "image", "url", "aff", "pins", "target", "active", "checked", "error")} | {"ways": ways})
+    return out
+
+
+def where(E, sid):
+    s = E.db.one("SELECT * FROM scans WHERE id=?", sid) if sid else None
+    scans = E.db.all("SELECT s.*, p.title, p.image FROM scans s LEFT JOIN products p ON p.id=s.pid ORDER BY s.id DESC LIMIT 30")
+    if not s:
+        return {"scans": scans}
+    rows = E.db.all("SELECT pin, city, available ok, price, qty, delivery, store, note FROM hits WHERE scan=? ORDER BY available DESC, city, pin", s["id"])
+    for r in rows:
+        r["area"] = (LOCATIONS.get(r["pin"]) or [0, 0, ""])[2]
+    return {"scans": scans, "scan": s, "rows": rows}
+
+
+def action(E, a, b):
+    """Every button of the dashboard. Returns a small dict; raises ValueError with a message for the person."""
+    if a == "add":
+        p, new = E.add(b.get("url"))
+        return {"id": p["id"], "new": new}
+    if a == "edit":
+        kw = {}
+        if "pins" in b:
+            kw["pins"], bad = T.read_pins(b["pins"])
+            if bad:
+                raise ValueError("Not understood: " + ", ".join(bad[:5]) + ". Use 6-digit pincodes or a city name.")
+        if "ways" in b:
+            kw["ways"] = list(b["ways"])
+        if "target" in b:
+            v = re.sub(r"[^\d.]", "", str(b["target"] or ""))
+            kw["target"] = float(v) if v else None
+        if "active" in b:
+            kw["active"] = bool(b["active"])
+        E.edit(b["id"], **kw)
+        return {}
+    if a == "delete":
+        E.delete(b["id"])
+        return {}
+    if a == "check":
+        p = E.product(b["id"])
+        if not p:
+            raise ValueError("Product not found.")
+        E.check([p])
+        err = E.product(b["id"])["error"]
+        if err:
+            raise ValueError("Not checked: " + err)
+        return {}
+    if a == "scan":
+        return {"id": E.scan(b["id"], b["way"], b.get("scope"))}
+    if a == "scan_stop":
+        E.stop_scan.add(int(b["id"]))
+        return {}
+    if a == "scan_send":
+        s = E.db.one("SELECT * FROM scans WHERE id=?", int(b["id"]))
+        ok, wait = T.tg_group(s["way"], E.scan_text(s["id"]))
+        if not ok:
+            raise ValueError("Telegram did not take the message. Check the bot token and chat id in .env.")
+        return {}
+    if a == "track_hits":                                   # track the product at the places where the search found it
+        s = E.db.one("SELECT * FROM scans WHERE id=?", int(b["id"]))
+        pins = [r["pin"] for r in E.db.all("SELECT pin FROM hits WHERE scan=? AND available=1 ORDER BY city LIMIT 200", s["id"])]
+        E.edit(s["pid"], pins=pins, active=True)
+        return {"n": len(pins)}
+    if a == "list_add":
+        return {"id": E.add_list(b.get("url"))}
+    if a == "list_edit":
+        E.db.run("UPDATE lists SET active=? WHERE id=?", int(bool(b["active"])), int(b["id"]))
+        return {}
+    if a == "list_delete":
+        E.db.run("DELETE FROM list_items WHERE list=?", int(b["id"]))
+        E.db.run("DELETE FROM lists WHERE id=?", int(b["id"]))
+        return {}
+    if a == "settings":
+        for k, v in b.items():
+            if k in T.SETTINGS:
+                try:
+                    E.set(k, v)
+                except (TypeError, ValueError):
+                    raise ValueError(f"{T.SETTINGS[k][3]}: enter a number.")
+        return {}
+    if a == "pause":
+        E.pause(b.get("on"))
+        return {}
+    if a == "tg_test":
+        w = b["way"]
+        ok, wait = T.tg_group(w, f"✅ Test from Jio Radar: {T.SHOP[w]} alerts arrive here.")
+        if not ok:
+            raise ValueError("Not sent. Check the bot token, chat id and topic id in .env; the reason is on the Logs page.")
+        return {}
+    raise ValueError("Unknown action.")
+
+
+def read(E, path, q):
+    g = lambda k, d="": (q.get(k) or [d])[0]  # noqa: E731
+    if path == "overview":
+        return overview(E)
+    if path == "products":
+        return products(E)
+    if path == "history":
+        return E.db.all("SELECT way, at, price FROM prices WHERE pid=? ORDER BY at", g("id"))[-1000:]
+    if path == "where":
+        return where(E, int(g("id", "0") or 0))
+    if path == "quick":
+        return E.db.all("SELECT * FROM quick ORDER BY city, name")
+    if path == "alerts":
+        return E.db.all("SELECT * FROM alerts ORDER BY id DESC LIMIT 200")
+    if path == "lists":
+        return {"lists": E.db.all("SELECT * FROM lists ORDER BY id DESC"),
+                "drops": E.db.all("SELECT i.*, l.shop, l.name FROM list_items i JOIN lists l ON l.id=i.list WHERE i.prev IS NOT NULL AND i.price<i.prev ORDER BY i.changed DESC LIMIT 200")}
+    if path == "settings":
+        return [{"k": k, "v": E.get(k), "min": s[1], "max": s[2], "label": s[3], "hint": s[4]} for k, s in T.SETTINGS.items()]
+    if path == "cities":
+        n = {}
+        for r in LOCATIONS.values():
+            n[r[1]] = n.get(r[1], 0) + 1
+        return sorted(n.items(), key=lambda x: (-x[1], x[0]))
+    if path == "logs":
+        return list(T.LOG)[-600:]
+    return None
+
+
+def serve(E):
+    password, key = T.env("DASH_PASSWORD"), secrets.token_bytes(32)
+    host, port = T.env("DASH_HOST", "127.0.0.1"), int(T.env("DASH_PORT", "8095"))
+    if not password and host not in ("127.0.0.1", "localhost"):
+        T.log("[dashboard] DASH_PASSWORD is empty, so the dashboard only opens on this computer")
+        host = "127.0.0.1"
+    token = lambda: hmac.new(key, hashlib.sha256(password.encode()).digest(), hashlib.sha256).hexdigest()  # noqa: E731
+    fails = {}
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def out(self, code, body, ctype="application/json", extra=()):
+            b = body.encode() if isinstance(body, str) else json.dumps(body, ensure_ascii=False).encode()
+            self.send_response(code)
+            for k, v in (("Content-Type", ctype + "; charset=utf-8"), ("Content-Length", str(len(b))), ("Cache-Control", "no-store"), ("X-Frame-Options", "DENY"), ("X-Content-Type-Options", "nosniff"), *extra):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(b)
+
+        def authed(self):
+            m = re.search(r"(?:^|;\s*)jr=([0-9a-f]{64})", self.headers.get("Cookie") or "")
+            return not password or bool(m and hmac.compare_digest(m.group(1), token()))
+
+        def do_GET(self):
+            u = urlsplit(self.path)
+            if u.path == "/":
+                return self.out(200, PAGE, "text/html")
+            if u.path.startswith("/api/"):
+                if not self.authed():
+                    return self.out(401, {"error": "login"})
+                try:
+                    d = read(E, u.path[5:], parse_qs(u.query))
+                except Exception as e:
+                    T.log(f"[error] dashboard {u.path}: {e!r}")
+                    return self.out(500, {"error": "Something went wrong. Details are on the Logs page."})
+                return self.out(404, {"error": "not found"}) if d is None else self.out(200, d)
+            self.out(404, {"error": "not found"})
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(n, 1_000_000))
+            if self.headers.get("X-Radar") != "1":            # another website can't send this header
+                return self.out(403, {"error": "refused"})
+            try:
+                b = json.loads(raw or b"{}")
+            except ValueError:
+                return self.out(400, {"error": "bad request"})
+            if self.path == "/login":
+                ip = self.headers.get("X-Real-IP") if self.client_address[0] == "127.0.0.1" else self.client_address[0]
+                f = fails.setdefault(ip, [0, 0])
+                if f[0] >= 5 and time.time() - f[1] < 300:
+                    return self.out(429, {"error": "Too many wrong passwords. Wait 5 minutes."})
+                if password and hmac.compare_digest(str(b.get("password") or "").encode(), password.encode()):
+                    fails.pop(ip, None)
+                    return self.out(200, {"ok": 1}, extra=[("Set-Cookie", f"jr={token()}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000")])
+                fails[ip] = [f[0] + 1 if time.time() - f[1] < 300 else 1, time.time()]
+                return self.out(401, {"error": "Wrong password."})
+            if not self.authed():
+                return self.out(401, {"error": "login"})
+            try:
+                return self.out(200, {"ok": 1, **action(E, self.path.replace("/api/", "", 1), b)})
+            except (ValueError, ShopError) as e:
+                return self.out(422, {"error": str(e)})
+            except Exception as e:
+                T.log(f"[error] {self.path}: {e!r}")
+                return self.out(500, {"error": "Something went wrong. Details are on the Logs page."})
+
+    s = ThreadingHTTPServer((host, port), H)
+    s.daemon_threads = True
+    T.log(f"[dashboard] http://{host}:{port}")
+    s.serve_forever()

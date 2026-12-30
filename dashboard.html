@@ -1,0 +1,212 @@
+<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Jio Radar</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem('jr_theme')||'dark'}catch(e){}</script>
+<style>
+:root{--bg:oklch(16.5% .01 240);--bg2:oklch(20% .011 240);--card:oklch(20.5% .011 240);--line:oklch(30% .013 238);--text:oklch(96% .006 235);--mut:oklch(72% .015 238);--acc:oklch(78% .13 232);--accfg:oklch(18% .03 240);--field:oklch(16.5% .01 240);
+ --ok:#4cc38a;--warn:#e5a93b;--bad:#ef6a5b;--blue:#6aa7e8;--r:8px;--r-sm:6px;--hover:oklch(24% .012 240);
+ --sans:"Host Grotesk",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+:root[data-theme=light]{--bg:oklch(98.8% .004 230);--bg2:oklch(96.5% .01 230);--card:#fff;--line:oklch(90% .014 232);--text:oklch(20% .025 245);--mut:oklch(46% .025 242);--acc:oklch(56% .14 237);--accfg:#fff;--field:#fff;
+ --ok:#1f7a4d;--warn:#9a6a00;--bad:#b3392c;--blue:#2c62a8;--r:10px;--r-sm:8px;--hover:oklch(95% .012 230)}
+*{box-sizing:border-box}html,body{margin:0;overflow-x:clip}
+body{background:var(--bg);color:var(--text);font:14px/1.45 var(--sans);-webkit-font-smoothing:antialiased}
+button,input,select{font:inherit;color:inherit}button{cursor:pointer}a{color:inherit;text-decoration:none}
+.mono{font-family:var(--mono)}.mut{color:var(--mut)}.sm{font-size:12px}.xs{font-size:11px}.b{font-weight:600}
+.app{display:grid;grid-template-columns:236px minmax(0,1fr);min-height:100vh}
+.side{position:sticky;top:0;height:100vh;border-right:1px solid var(--line);background:var(--bg);display:flex;flex-direction:column;padding:18px 12px;gap:4px}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 8px 18px;font-weight:700;font-size:16px;letter-spacing:-.01em}
+.brand i{width:26px;height:26px;border-radius:7px;background:var(--acc);display:grid;place-items:center;color:var(--accfg)}
+.nav{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:var(--r-sm);color:var(--mut);font-weight:500;border:0;background:none;width:100%;text-align:left}
+.nav:hover{background:var(--hover);color:var(--text)}.nav.on{background:var(--hover);color:var(--text);box-shadow:inset 2px 0 0 var(--acc)}
+.nav .n{margin-left:auto;font-size:11px;color:var(--mut);font-family:var(--mono)}
+.side .sp{flex:1}.sidebox{border:1px solid var(--line);border-radius:var(--r);padding:10px 12px;font-size:12px;color:var(--mut);display:grid;gap:6px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);margin-right:6px}.dot.off{background:var(--bad)}
+.main{padding:22px 28px 60px;max-width:1280px;width:100%}
+.top{display:flex;align-items:center;gap:10px;margin-bottom:18px;flex-wrap:wrap}.top h1{font-size:20px;margin:0;letter-spacing:-.01em;font-weight:650}.top .sp{flex:1}
+.btn{border:1px solid var(--line);background:var(--card);padding:7px 12px;border-radius:var(--r-sm);font-weight:500;display:inline-flex;align-items:center;gap:7px;line-height:1.2;white-space:nowrap}
+.btn:hover{background:var(--hover)}.btn.pri{background:var(--acc);border-color:var(--acc);color:var(--accfg);font-weight:600}.btn.pri:hover{filter:brightness(1.07)}
+.btn.bad{color:var(--bad)}.btn.sm{padding:5px 9px;font-size:12px}.btn[disabled]{opacity:.5;pointer-events:none}.btn.ic{padding:7px}
+.btn.on{border-color:var(--acc);color:var(--acc)}
+svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:18px}
+.stat{border:1px solid var(--line);background:var(--card);border-radius:var(--r);padding:14px 16px}.stat .l{color:var(--mut);font-size:12px}.stat .v{font-size:24px;font-weight:650;letter-spacing:-.02em;margin-top:4px}.stat .s{color:var(--mut);font-size:12px;margin-top:2px}
+.card{border:1px solid var(--line);background:var(--card);border-radius:var(--r)}.pad{padding:16px}
+.bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+.field{background:var(--field);border:1px solid var(--line);border-radius:var(--r-sm);padding:8px 11px;min-width:0}select.field{height:34px;padding-top:0;padding-bottom:0}.seg{min-height:34px;align-items:center}.seg button{min-height:28px;padding-top:0;padding-bottom:0}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}.chips button{border:1px solid var(--line);background:var(--bg2);color:var(--mut);padding:5px 12px;border-radius:99px;font-size:12.5px;font-weight:500;white-space:nowrap}.chips button:hover{color:var(--text);border-color:var(--mut)}.chips button.on{background:var(--acc);color:var(--accfg);border-color:var(--acc)}.chips button i{font-style:normal;opacity:.65;margin-left:4px;font-variant-numeric:tabular-nums}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}.tile{background:var(--card);border:1px solid var(--line);border-left:3px solid var(--tc,var(--line));border-radius:var(--r);padding:10px 14px;text-align:left;color:var(--text);cursor:pointer}.tile:hover{background:var(--hover)}.tile.on{box-shadow:0 0 0 1px var(--tc,var(--acc));background:var(--hover)}.tile b{font-size:22px;display:block;font-variant-numeric:tabular-nums;line-height:1.2}.tile span{font-size:12px;color:var(--mut)}
+.t0{--tc:var(--bad)}.t1{--tc:var(--warn)}.t2{--tc:var(--blue)}.t3{--tc:var(--mut)}
+select.tsel{font-weight:700;width:98px;padding:5px 6px;border-color:var(--tc,var(--line));color:var(--tc,var(--text))}
+.bulk{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 14px;margin-bottom:12px;background:var(--card);border:1px solid var(--acc);border-radius:var(--r);box-shadow:0 6px 24px #0004}.bulk.hide{display:none}
+.cbx{width:16px;height:16px;accent-color:var(--acc);cursor:pointer}.cat{display:inline-block;font-size:10.5px;padding:1px 7px;border-radius:99px;background:var(--bg2);border:1px solid var(--line);color:var(--mut);margin-left:6px;vertical-align:1px}
+tr.sel{background:color-mix(in oklab,var(--acc) 9%,transparent)}
+.field:focus{outline:2px solid color-mix(in oklab,var(--acc) 45%,transparent);border-color:var(--acc)}
+.field::placeholder{color:var(--mut);opacity:.8}.grow{flex:1;min-width:200px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:var(--r-sm);padding:2px;background:var(--bg2);flex-wrap:wrap;gap:2px}
+.seg button{border:0;background:none;padding:5px 11px;border-radius:5px;color:var(--mut);font-weight:500;font-size:13px}.seg button:hover{color:var(--text)}.seg button.on{background:var(--card);color:var(--text);box-shadow:0 0 0 1px var(--line)}
+.tag{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;padding:2px 8px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}
+.tag.ok{color:var(--ok);border-color:color-mix(in oklab,var(--ok) 40%,transparent)}.tag.bad{color:var(--bad);border-color:color-mix(in oklab,var(--bad) 40%,transparent)}
+.tag.acc{color:var(--acc);border-color:color-mix(in oklab,var(--acc) 45%,transparent)}.tag.warn{color:var(--warn);border-color:color-mix(in oklab,var(--warn) 40%,transparent)}
+.deals{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px}
+.deal{padding:16px;display:flex;flex-direction:column;gap:12px}.deal>*{flex:none}.deal>.foot{margin-top:auto}.deal:hover{border-color:color-mix(in oklab,var(--acc) 50%,var(--line))}
+.deal h3{margin:0;font-size:14px;font-weight:600;line-height:1.35;height:2.7em;display:-webkit-box;-webkit-line-clamp:2;line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.deal .tags{display:flex;gap:6px;flex-wrap:nowrap;overflow:hidden;min-width:0;height:22px;align-items:center}.deal .tags .tag{white-space:nowrap;flex:none}
+.deal .head{height:22px}
+.deal .notes{display:grid;gap:8px;align-content:start;min-height:130px}
+.deal .note{display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden;-webkit-line-clamp:2;line-clamp:2;overflow-wrap:anywhere}
+.deal .note.t3{-webkit-line-clamp:3;line-clamp:3}
+.kv{display:grid;gap:6px;border:1px solid var(--line);border-radius:var(--r-sm);padding:10px 12px;background:var(--bg2)}.kv div{display:flex;justify-content:space-between;gap:10px}
+.final{color:var(--ok);font-weight:700;font-size:16px}.note{font-size:12px;color:var(--mut);border-left:2px solid var(--line);padding:1px 0 1px 10px}.note b{color:var(--text);font-weight:600}
+.row{display:flex;align-items:center;gap:8px}.row.sb{justify-content:space-between}.wrap{flex-wrap:wrap}
+table{width:100%;border-collapse:collapse}th{font-size:12px;font-weight:500;color:var(--mut);text-align:left;padding:10px 14px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:11px 14px;border-bottom:1px solid var(--line);vertical-align:middle}tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:var(--hover)}
+.tw{overflow-x:auto}.clamp{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;max-width:420px;font-weight:500}
+.thumb{width:40px;height:40px;border-radius:6px;background:#fff;object-fit:contain;flex:none;border:1px solid var(--line)}.thumb.ph{background:var(--bg2)}
+.sw{width:38px;height:22px;border-radius:99px;border:1px solid var(--line);background:var(--bg2);position:relative;padding:0;transition:background .12s;flex:none}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--mut);transition:transform .12s,background .12s}
+.sw.on{background:var(--acc);border-color:var(--acc)}.sw.on::after{transform:translateX(16px);background:var(--accfg)}
+.grp td{padding:18px 14px 6px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--acc);font-weight:700;border-bottom:1px solid var(--line)}
+.grp:hover{background:none!important}
+.toast{position:fixed;right:20px;bottom:20px;background:var(--card);border:1px solid var(--line);padding:10px 14px;border-radius:var(--r-sm);box-shadow:0 8px 30px rgba(0,0,0,.25);opacity:0;transform:translateY(8px);transition:.18s;pointer-events:none;z-index:50;max-width:340px}
+.toast.show{opacity:1;transform:none}.toast.err{border-color:var(--bad);color:var(--bad)}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.5);display:grid;place-items:center;z-index:40;padding:20px}.modal>div{width:min(760px,100%)}
+.term{background:#0a0e13;color:#c9d4df;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;border:1px solid var(--line);border-radius:var(--r);height:calc(100vh - 290px);min-height:320px;overflow:auto;padding:10px 14px;white-space:pre-wrap;word-break:break-word}
+.term div{padding:0 2px;border-radius:3px}.term div:hover{background:#ffffff0d}.term .e{color:#ff7b6e}.term .w{color:#f0b85a}.term .a{color:#6cb8ff}.term .d{color:#7fd9a8}.term .t{color:#6f8196}.term .x{color:#b79bff}
+.tb{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}.live{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--mut)}.live i{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px #4cc38a33}.live.off i{background:var(--mut);box-shadow:none}
+.fpanel{border:1px solid var(--acc);border-radius:var(--r);background:var(--card);padding:14px 16px;margin-bottom:12px}.fpanel.hide{display:none}.fpanel label{display:block;font-size:12px;color:var(--mut);margin:0 0 4px}.fgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:900px){.fgrid{grid-template-columns:1fr}}
+.empty{text-align:center;padding:60px 20px;color:var(--mut)}
+.sk{height:14px;border-radius:5px;background:linear-gradient(90deg,var(--bg2),var(--hover),var(--bg2));background-size:200% 100%;animation:sk 1.1s infinite}
+@keyframes sk{to{background-position:-200% 0}}@keyframes sp{to{transform:rotate(360deg)}}.spin svg{animation:sp .9s linear infinite}
+.pg{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;border-top:1px solid var(--line);color:var(--mut);font-size:12px}
+.hide{display:none!important}.kvl>div{display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px solid var(--line);gap:12px}.kvl>div:last-child{border-bottom:0}
+h2{font-size:15px;margin:0 0 6px;font-weight:650}.g2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+@media(max-width:900px){.app{grid-template-columns:1fr}.side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--line);padding:10px}.brand{padding:0 8px}.side .sp,.sidebox{display:none}
+ .nav{width:auto}.stats{grid-template-columns:repeat(2,1fr)}.main{padding:16px 14px 50px}.g2{grid-template-columns:1fr}}
+
+/* ---- Jio Radar ---- */
+.w-rd{--wc:#5b8def}.w-jm{--wc:#1c9fd8}.w-jq{--wc:#ef5a4c}
+.way{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;white-space:nowrap}.way::before{content:"";width:8px;height:8px;border-radius:2px;background:var(--wc)}
+.item{padding:14px 16px;margin-bottom:10px}.item .hd{display:flex;gap:12px;align-items:flex-start}.item .hd .thumb{width:52px;height:52px}
+.item h3{margin:0 0 4px;font-size:14px;font-weight:600;line-height:1.35}.item h3 a:hover{color:var(--acc)}
+.item .act{margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.ways{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:10px;margin-top:12px}
+.wb{border:1px solid var(--line);border-radius:var(--r-sm);background:var(--bg2);padding:10px 12px}.wb .p{font-size:18px;font-weight:650;letter-spacing:-.01em}
+.pins{margin-top:8px;border-top:1px solid var(--line);max-height:230px;overflow:auto}.pins>div{display:flex;gap:8px;align-items:baseline;padding:6px 0;border-bottom:1px solid var(--line);font-size:12.5px}.pins>div:last-child{border:0}
+.pins .st{width:7px;height:7px;border-radius:50%;background:var(--mut);flex:none;align-self:center;opacity:.5}.pins .st.y{background:var(--ok);opacity:1}.pins .r{margin-left:auto;text-align:right;color:var(--mut)}
+.pbar{height:6px;border-radius:4px;background:var(--bg2);overflow:hidden;margin:10px 0}.pbar i{display:block;height:100%;background:var(--acc)}
+.lbl{display:block;font-size:12px;color:var(--mut);margin-bottom:5px}.fg{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}.fg .field{width:100%}
+.err{color:var(--bad);font-size:12.5px;margin-top:6px}.city{display:inline-flex;gap:6px;border:1px solid var(--line);border-radius:99px;padding:3px 10px;margin:0 6px 6px 0;font-size:12px}
+.login{min-height:100vh;display:grid;place-items:center;padding:20px}.login form{width:min(340px,100%)}
+button:focus-visible,a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+@media(max-width:900px){.app{grid-template-columns:minmax(0,1fr)}.side{min-width:0}#nav{display:flex;overflow-x:auto;width:100%}#nav .nav{white-space:nowrap}.item .hd{flex-wrap:wrap}.item .act{margin-left:0;width:100%;justify-content:flex-start}.main{min-width:0}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style></head><body><div id="root"></div><div class="toast" id="toast" role="status"></div><div id="modal"></div>
+<script>
+"use strict";
+const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const inr=n=>n||n===0?'₹'+Number(n).toLocaleString('en-IN'):'–',num=n=>Number(n||0).toLocaleString('en-IN');
+const when=t=>t?new Date(t*1000).toLocaleString('en-IN',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit',timeZone:'Asia/Kolkata'}):'–';
+const ago=t=>{if(!t)return 'never';const s=Math.max(0,Date.now()/1000-t);return s<90?Math.round(s)+' s ago':s<5400?Math.round(s/60)+' min ago':s<172800?Math.round(s/3600)+' h ago':Math.round(s/86400)+' days ago'};
+const safe=u=>/^https:\/\//.test(u||'')?esc(u):'#';
+const W={rd:'Reliance Digital',jm:'JioMart',jq:'JioMart Quick'},way=w=>`<span class="way w-${w}">${W[w]}</span>`;
+const TABS=[['products','Products'],['where','Where available'],['lists','Price drops'],['quick','Quick stores'],['alerts','Alerts'],['settings','Settings'],['logs','Logs']];
+const S={tab:'products',ov:null,data:{},open:new Set(),scan:0,q:'',shop:'',pick:null,sig:'',hitq:''};
+let toastT;const toast=(m,bad)=>{const t=$('#toast');t.textContent=m;t.className='toast show'+(bad?' err':'');clearTimeout(toastT);toastT=setTimeout(()=>t.className='toast',bad?5000:2500)};
+async function get(p){const r=await fetch('/api/'+p);if(r.status===401){login();throw 0}const d=await r.json();if(!r.ok)throw Error(d.error||'Failed');return d}
+async function post(p,b){const r=await fetch(p[0]==='/'?p:'/api/'+p,{method:'POST',headers:{'X-Radar':'1','Content-Type':'application/json'},body:JSON.stringify(b||{})});const d=await r.json().catch(()=>({}));if(r.status===401&&p!=='/login'){login();throw 0}if(!r.ok)throw Error(d.error||'Failed');return d}
+const oops=e=>{if(e)toast(e.message||'The tracker did not answer',1)};
+async function act(btn,p,b,msg){if(btn)btn.disabled=true;try{const d=await post(p,b);if(msg)toast(typeof msg==='function'?msg(d):msg);await load();return d}catch(e){oops(e)}finally{if(btn)btn.disabled=false}}
+
+function login(){S.ov=null;$('#root').innerHTML=`<div class="login"><form class="card pad" id="lf"><div class="brand" style="padding:0 0 14px">Jio Radar</div><label class="lbl" for="pw">Password</label><input class="field" id="pw" type="password" autocomplete="current-password" style="width:100%" autofocus><div class="err" id="le"></div><button class="btn pri" style="margin-top:12px;width:100%;justify-content:center">Log in</button></form></div>`;
+ $('#lf').onsubmit=async e=>{e.preventDefault();try{await post('/login',{password:$('#pw').value});start()}catch(x){$('#le').textContent=x.message||'Failed'}}}
+function frame(){$('#root').innerHTML=`<div class="app"><aside class="side"><div class="brand"><i><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 12 18 7"/><circle cx="12" cy="12" r="1.5"/></svg></i>Jio Radar</div><div id="nav"></div><div class="sp"></div><div class="sidebox" id="sb"></div><button class="nav" data-a="theme">Light / dark theme</button></aside>
+ <main class="main"><div class="top"><h1 id="ti"></h1><span class="sp"></span><button class="btn" id="run" data-a="pause"></button></div><div id="v"></div></main></div>`}
+function chrome(){const o=S.ov,n=o.n,c={products:n.products,lists:n.lists,quick:n.quick,alerts:n.alerts};
+ $('#nav').innerHTML=TABS.map(([k,l])=>`<button class="nav ${S.tab===k?'on':''}" data-tab="${k}">${l}<span class="n">${c[k]||''}</span></button>`).join('');
+ $('#ti').textContent=TABS.find(t=>t[0]===S.tab)[1];$('#run').textContent=o.paused?'Start tracking':'Pause tracking';$('#run').className='btn'+(o.paused?' pri':'');
+ $('#sb').innerHTML=`<div><span class="dot ${o.paused?'off':''}"></span>${o.paused?'Paused':'Tracking'}</div>`+['rd','jm'].map(k=>{const s=o.shops[k],r=o.round[k];return `<div><b style="color:var(--text)">${W[k]}</b><br>${s.rest?`<span style="color:var(--bad)">blocked, resting ${s.rest} s</span>`:r?`last round ${ago(r.at)}, ${r.took} s`:'no round yet'}<br>proxy ${s.proxy?'on':'off'} · Telegram ${o.telegram[k]?'on':'<span style="color:var(--warn)">not set</span>'}</div>`}).join('')}
+
+/* ---------- pages ---------- */
+const V={};
+V.products=()=>{const all=S.data.products||[],q=S.q.toLowerCase(),ps=all.filter(p=>(!S.shop||p.shop===S.shop)&&(!q||(p.title+p.id).toLowerCase().includes(q))),n=S.ov.n;
+ return `<div class="stats"><div class="stat"><div class="l">Tracked now</div><div class="v">${n.active}</div><div class="s">of ${n.products} saved</div></div><div class="stat"><div class="l">In stock somewhere</div><div class="v">${n.stock}</div><div class="s">at your pincodes</div></div><div class="stat"><div class="l">Price drops, 24 h</div><div class="v">${n.drops}</div><div class="s">products and lists</div></div><div class="stat"><div class="l">Alerts, 24 h</div><div class="v">${n.alerts}</div><div class="s">all kinds</div></div></div>
+ <form class="bar" data-f="add"><input class="field grow" name="url" id="addu" placeholder="Paste a JioMart or Reliance Digital product link" aria-label="Product link" autocomplete="off"><button class="btn pri">Add product</button></form>
+ ${all.length?`<div class="bar"><div class="seg">${[['','All'],['rd','Reliance Digital'],['jm','JioMart']].map(([k,l])=>`<button class="${S.shop===k?'on':''}" data-shop="${k}">${l}</button>`).join('')}</div><input class="field" id="fq" placeholder="Search products" aria-label="Search products" value="${esc(S.q)}"></div>`:''}
+ ${ps.map(item).join('')||`<div class="card empty">${all.length?'No product matches.':'No products yet. Paste a product link above, choose pincodes, and tracking starts.'}</div>`}`};
+function item(p){const open=S.open.has(p.id);return `<div class="card item" id="p-${p.id}"><div class="hd">${p.image?`<img class="thumb" src="${safe(p.image)}" alt="" loading="lazy" referrerpolicy="no-referrer">`:'<div class="thumb ph"></div>'}<div style="min-width:0"><h3><a href="${safe(p.url)}" target="_blank" rel="noopener noreferrer">${esc(p.title)}</a></h3><div class="sm mut"><span class="mono">${p.id}</span> · ${p.pins.length} pincode${p.pins.length===1?'':'s'}${p.target?` · target ${inr(p.target)}`:''} · checked ${ago(p.checked)}</div>${p.error?`<div class="err">Last check failed: ${esc(p.error)}</div>`:''}</div>
+ <div class="act"><button class="btn sm" data-a="where" data-id="${p.id}">Find where available</button><button class="btn sm" data-a="edit" data-id="${p.id}">Edit</button><button class="btn sm" data-a="check" data-id="${p.id}">Check now</button><button class="sw ${p.active?'on':''}" role="switch" aria-checked="${!!p.active}" aria-label="Track ${esc(p.id)}" title="${p.active?'Tracking on':'Tracking off'}" data-a="active" data-id="${p.id}"></button></div></div>
+ <div class="ways">${p.ways.map(w=>`<div class="wb"><div class="row sb">${way(w.way)}<span class="tag ${w.live?'ok':w.of?'bad':''}">${w.of?(w.live?`in stock at ${w.live} of ${w.of}`:'out of stock'):'not checked yet'}</span></div><div class="row" style="margin-top:6px;align-items:baseline"><span class="p">${inr(w.price)}</span>${w.mrp&&w.price&&w.mrp>w.price?`<span class="sm mut"><s>${inr(w.mrp)}</s> ${Math.round((1-w.price/w.mrp)*100)}% off</span>`:''}</div><div class="sm mut">${w.low?`lowest ${inr(w.low)} on ${when(w.low_at).split(',')[0]}`:'&nbsp;'}</div>
+ ${open&&w.rows.length?`<div class="pins">${w.rows.map(r=>`<div><span class="st ${r.ok?'y':''}"></span><span>${esc(r.name)}${r.store&&r.ok&&w.way==='jq'?`<br><span class="mut">${esc(r.store)}</span>`:''}</span><span class="r">${r.ok?`${inr(r.price)}${r.qty?` · ${num(r.qty)} left`:''}<br>${esc(r.when||'')}`:esc(r.when==='No Quick store here'?r.when:'not available')}</span></div>`).join('')}</div>`:''}</div>`).join('')}</div>
+ ${p.ways.some(w=>w.rows.length)?`<button class="btn sm" style="margin-top:10px" data-a="open" data-id="${p.id}">${open?'Hide pincodes':'Show pincodes'}</button> <button class="btn sm" style="margin-top:10px" data-a="hist" data-id="${p.id}">Price history</button>`:''}</div>`}
+
+V.where=()=>{const d=S.data.where||{scans:[]},ps=S.data.products||[],s=d.scan,pk=S.pick&&ps.find(p=>p.id===S.pick)||ps[0];
+ const f=ps.length?`<form class="card pad" data-f="scan" style="margin-bottom:14px"><div class="fg"><div><label class="lbl" for="si">Product</label><select class="field" id="si" name="id">${ps.map(p=>`<option value="${p.id}" ${pk&&p.id===pk.id?'selected':''}>${p.id} · ${esc(p.title.slice(0,70))}</option>`).join('')}</select></div>
+ <div><label class="lbl" for="sw">Shop</label><select class="field" id="sw" name="way">${(pk&&pk.shop==='jm'?['jq','jm']:['rd']).map(w=>`<option value="${w}">${W[w]}</option>`).join('')}</select></div>
+ <div><label class="lbl" for="sc">Where</label><input class="field" id="sc" name="scope" list="cities" placeholder="All India, or cities / pincodes" autocomplete="off"><datalist id="cities">${(S.data.cities||[]).map(c=>`<option value="${esc(c[0])}">${c[1]} pincodes</option>`).join('')}</datalist></div></div>
+ <div class="row" style="margin-top:12px"><button class="btn pri">Find where available</button><span class="sm mut">Empty = all India, ${num((S.data.cities||[]).reduce((a,c)=>a+c[1],0))} pincodes. Several cities: separate with commas.</span></div></form>`:'<div class="card empty">Add a product on the Products page first.</div>';
+ let r='';if(s){const hit=d.rows.filter(x=>x.ok),by={};hit.forEach(x=>(by[x.city||'Other']=by[x.city||'Other']||[]).push(x));const run=s.status==='running',pr=hit.map(x=>x.price).filter(Boolean),t=d.scans.find(x=>x.id===s.id)||{},q=S.hitq.toLowerCase(),show=d.rows.filter(x=>!q||(x.pin+' '+x.city+' '+x.area).toLowerCase().includes(q));
+ r=`<div class="card pad" style="margin-bottom:14px"><div class="row sb wrap"><div style="min-width:0"><h2 style="margin:0">${esc(t.title||s.pid)}</h2><div class="sm mut row wrap" style="margin-top:4px">${way(s.way)} <span>${esc(s.scope)} · ${when(s.at)}</span></div></div><div class="row wrap">${run?`<button class="btn sm bad" data-a="scan_stop" data-id="${s.id}">Stop</button>`:`<button class="btn sm" data-a="csv">Download CSV</button><button class="btn sm" data-a="scan_send" data-id="${s.id}">Send to Telegram</button>${hit.length?`<button class="btn sm pri" data-a="track_hits" data-id="${s.id}">Track these ${Math.min(200,hit.length)} pincodes</button>`:''}`}</div></div>
+ ${run?`<div class="pbar" role="progressbar" aria-valuemin="0" aria-valuemax="${s.total}" aria-valuenow="${s.done}"><i style="width:${s.done/s.total*100}%"></i></div>`:''}
+ <div style="margin-top:10px"><b>In stock at ${num(s.found)} of ${num(s.done-s.errors)} pincodes checked</b>${run?` · ${num(s.total-s.done)} to go`:''}${s.status==='stopped'?' · stopped early':''}${s.errors?` · <span style="color:var(--warn)">${num(s.errors)} could not be checked</span>`:''}${pr.length?` · ${inr(Math.min(...pr))}${Math.max(...pr)!==Math.min(...pr)?' to '+inr(Math.max(...pr)):''}`:''}</div>
+ <div style="margin-top:12px">${Object.entries(by).sort((a,b)=>b[1].length-a[1].length).slice(0,40).map(([c,l])=>`<span class="city">${esc(c)} <b>${l.length}</b></span>`).join('')}</div></div>
+ <div class="bar"><input class="field grow" id="hq" placeholder="Search a city, area or pincode" aria-label="Search results" value="${esc(S.hitq)}"></div>
+ <div class="card tw"><table><thead><tr><th>Pincode</th><th>City</th><th>Stock</th><th>Price</th><th>Delivery</th><th>Store</th></tr></thead><tbody>${show.slice(0,500).map(x=>`<tr><td class="mono">${x.pin}</td><td>${esc(x.area&&x.area!==x.city?x.area+', '+x.city:x.city)}</td><td>${x.ok?`<span class="tag ok">in stock${x.qty&&s.way!=='rd'?' · '+num(x.qty):''}</span>`:x.ok===0?`<span class="tag">${esc(x.note||'not available')}</span>`:`<span class="tag warn">not checked: ${esc(x.note)}</span>`}</td><td>${inr(x.price)}</td><td class="sm">${esc(x.ok?x.delivery:'')}</td><td class="sm mut">${esc(x.ok?x.store:'')}</td></tr>`).join('')||'<tr><td colspan="6" class="empty">Nothing here yet.</td></tr>'}</tbody></table>${show.length>500?`<div class="pg">Showing 500 of ${num(show.length)}. Search, or download the CSV for all.</div>`:''}</div>`}
+ const h=d.scans.length?`<h2 style="margin:22px 0 10px">Earlier searches</h2><div class="card tw"><table><tbody>${d.scans.map(x=>`<tr><td>${when(x.at)}</td><td><div class="clamp">${esc(x.title||x.pid)}</div></td><td>${way(x.way)}</td><td class="sm">${esc(x.scope)}</td><td>${x.status==='running'?'running':`${num(x.found)} of ${num(x.done-x.errors)}`}</td><td><button class="btn sm" data-a="scan_open" data-id="${x.id}">Open</button></td></tr>`).join('')}</tbody></table></div>`:'';
+ return f+r+h};
+
+V.lists=()=>{const d=S.data.lists||{lists:[],drops:[]};return `<form class="bar" data-f="list"><input class="field grow" name="url" placeholder="Paste a collection, category or search link from either site" aria-label="List link" autocomplete="off"><button class="btn pri">Watch this list</button></form>
+ ${d.lists.length?`<div class="card tw" style="margin-bottom:20px"><table><thead><tr><th>List</th><th>Shop</th><th>Products</th><th>Checked</th><th></th></tr></thead><tbody>${d.lists.map(l=>`<tr><td><a href="${safe(l.url)}" target="_blank" rel="noopener noreferrer" class="b">${esc(l.name)}</a>${l.error?`<div class="err">${esc(l.error)}</div>`:''}</td><td>${way(l.shop)}</td><td>${num(l.items)}</td><td class="sm">${ago(l.checked)}</td><td><div class="row" style="justify-content:flex-end"><button class="sw ${l.active?'on':''}" role="switch" aria-checked="${!!l.active}" aria-label="Watch ${esc(l.name)}" data-a="list_on" data-id="${l.id}" data-on="${l.active?0:1}"></button><button class="btn sm bad" data-a="list_delete" data-id="${l.id}">Delete</button></div></td></tr>`).join('')}</tbody></table></div>`:'<div class="card empty" style="margin-bottom:20px">No lists yet. Example: open a mobiles collection on JioMart and paste its link here. Every product in it is watched for price drops.</div>'}
+ <h2 style="margin-bottom:10px">Latest drops</h2><div class="card tw"><table><thead><tr><th>Product</th><th>Now</th><th>Was</th><th>Drop</th><th>Lowest</th><th>When</th></tr></thead><tbody>${d.drops.map(x=>`<tr><td><div class="row">${x.image?`<img class="thumb" src="${safe(x.image)}" alt="" loading="lazy" referrerpolicy="no-referrer">`:''}<div><a class="clamp" href="${safe(x.url)}" target="_blank" rel="noopener noreferrer">${esc(x.title)}</a>${way(x.shop)}</div></div></td><td class="b">${inr(x.price)}</td><td class="mut">${inr(x.prev)}</td><td><span class="tag ok">${Math.round((1-x.price/x.prev)*100)}% · ${inr(x.prev-x.price)}</span></td><td>${inr(x.low)}</td><td class="sm">${when(x.changed)}</td></tr>`).join('')||'<tr><td colspan="6" class="empty">No drops seen yet. The first round only saves the prices.</td></tr>'}</tbody></table></div>`};
+
+V.quick=()=>{const d=S.data.quick||[],q=S.q.toLowerCase(),s=d.filter(x=>!q||(x.name+' '+x.city+' '+x.pin).toLowerCase().includes(q));return `<div class="sm mut" style="margin-bottom:12px">Every JioMart Quick store found while checking. An all-India Quick search fills this list.</div>${d.length?`<div class="bar"><input class="field grow" id="fq" placeholder="Search a store, city or pincode" aria-label="Search stores" value="${esc(S.q)}"></div>`:''}<div class="card tw"><table><thead><tr><th>Store</th><th>Department</th><th>City</th><th>Pincode</th><th>Hours</th><th>Store id</th></tr></thead><tbody>${s.slice(0,1000).map(x=>`<tr><td class="b">${esc(x.name)}</td><td>${esc(x.dept)}</td><td>${esc(x.city)}</td><td class="mono">${esc(x.pin)}</td><td>${esc(x.open)} – ${esc(x.close)}</td><td class="mono">${esc(x.id)}</td></tr>`).join('')||'<tr><td colspan="6" class="empty">No Quick stores found yet.</td></tr>'}</tbody></table></div>`};
+V.alerts=()=>{const d=S.data.alerts||[],K={stock:['ok','in stock'],drop:['acc','price drop'],target:['warn','target']};return `<div class="card tw"><table><thead><tr><th>Time</th><th>Kind</th><th>Product</th><th>Shop</th><th>Telegram</th></tr></thead><tbody>${d.map(a=>`<tr><td class="sm">${when(a.at)}</td><td><span class="tag ${K[a.kind][0]}">${K[a.kind][1]}</span></td><td><a class="clamp" href="${safe(a.url)}" target="_blank" rel="noopener noreferrer">${esc(a.title)}</a>${a.pid?`<span class="xs mut mono">${esc(a.pid)}</span>`:''}</td><td>${way(a.way)}</td><td>${a.sent?'<span class="tag ok">sent</span>':'<span class="tag">not sent</span>'}</td></tr>`).join('')||'<tr><td colspan="5" class="empty">No alerts yet.</td></tr>'}</tbody></table></div>`};
+V.settings=()=>`<form class="card pad" data-f="settings"><div class="fg">${(S.data.settings||[]).map(s=>`<div><label class="lbl" for="s-${s.k}">${esc(s.label)}</label><input class="field" id="s-${s.k}" name="${s.k}" type="number" step="any" min="${s.min}" max="${s.max}" value="${s.v}"><div class="xs mut" style="margin-top:4px">${esc(s.hint)}</div></div>`).join('')}</div><button class="btn pri" style="margin-top:16px">Save settings</button></form>
+ <div class="card pad" style="margin-top:14px"><h2>Telegram</h2><div class="sm mut" style="margin-bottom:12px">Bots, groups and topics are set in .env.</div><div class="row wrap">${['rd','jm','jq'].map(w=>`<button class="btn" data-a="tg_test" data-w="${w}">Test ${W[w]}</button>`).join('')}</div></div>
+ <div class="card pad" style="margin-top:14px"><h2>Requests since the start</h2><div class="kvl">${['rd','jm'].map(k=>{const s=S.ov.shops[k];return `<div><span>${W[k]}</span><span>${num(s.ok)} ok · ${num(s.errors)} failed · ${num(s.blocked)} blocked · ${s.ok?Math.round(s.ms/s.ok):0} ms${s.last_error?` · last error: ${esc(s.last_error)}`:''}</span></div>`}).join('')}</div></div>`;
+V.logs=()=>`<div class="term" id="term">${(S.data.logs||[]).map(l=>`<div class="${/error|fail|not sent|HTTP/i.test(l)?'e':/\[stock\]/.test(l)?'d':/\[drop\]|\[target\]/.test(l)?'a':''}">${esc(l)}</div>`).join('')}</div>`;
+
+/* ---------- drawing: only when something changed, and never while the person types ---------- */
+function draw(force){if(!S.ov)return;const v=$('#v'),a=document.activeElement;chrome();if(!force&&a&&v.contains(a)&&/INPUT|SELECT/.test(a.tagName)&&(a.value||a.tagName==='SELECT'))return;const h=V[S.tab]();if(!force&&h===S.sig)return;S.sig=h;
+ const keep=[...v.querySelectorAll('.pins')].map(x=>x.scrollTop),t=$('#term'),end=!t||t.scrollHeight-t.scrollTop-t.clientHeight<40;v.innerHTML=h;v.querySelectorAll('.pins').forEach((x,i)=>x.scrollTop=keep[i]||0);if($('#term')&&end)$('#term').scrollTop=1e9}
+async function load(force){const t=S.tab,need={products:['products'],where:['products','cities','where'],lists:['lists'],quick:['quick'],alerts:['alerts'],settings:['settings'],logs:['logs']}[t];
+ try{const [ov,...r]=await Promise.all([get('overview'),...need.map(n=>n==='cities'&&S.data.cities?S.data.cities:n==='settings'&&S.data.settings&&!force?S.data.settings:get(n==='where'?'where?id='+S.scan:n))]);S.ov=ov;need.forEach((n,i)=>S.data[n]=r[i]);if(t===S.tab)draw(force)}catch(e){oops(e)}}
+function modal(h){$('#modal').innerHTML=h?`<div class="modal" data-a="close"><div class="card pad" role="dialog" aria-modal="true">${h}</div></div>`:'';const f=$('#modal input');if(f)f.focus()}
+function edit(p){modal(`<h2>${esc(p.title)}</h2><form data-f="edit" data-id="${p.id}"><label class="lbl" for="ep" style="margin-top:12px">Pincodes or cities, separated by commas</label><textarea class="field" id="ep" name="pins" rows="4" style="width:100%;color:inherit;font:inherit">${esc(p.pins.join(', '))}</textarea>
+ ${p.shop==='jm'?`<fieldset style="border:0;padding:0;margin:14px 0 0"><legend class="lbl">Check on</legend><div class="row wrap" style="gap:18px">${['jm','jq'].map(w=>`<label class="row"><input type="checkbox" class="cbx" name="ways" value="${w}" ${p.ways.some(x=>x.way===w)?'checked':''}>${way(w)}</label>`).join('')}</div></fieldset>`:''}
+ <label class="lbl" for="et" style="margin-top:14px">Target price (optional)</label><input class="field" id="et" name="target" inputmode="numeric" placeholder="Alert at this price or less" value="${p.target||''}">
+ <div class="row sb" style="margin-top:18px"><button type="button" class="btn bad" data-a="delete" data-id="${p.id}">Delete product</button><div class="row"><button type="button" class="btn" data-a="close">Cancel</button><button class="btn pri">Save</button></div></div></form>`)}
+async function hist(p){const h=await get('history?id='+p.id);modal(`<h2>${esc(p.title)}</h2>${p.ways.map(w=>{const r=h.filter(x=>x.way===w.way);if(!r.length)return '';const lo=Math.min(...r.map(x=>x.price)),hi=Math.max(...r.map(x=>x.price)),t0=r[0].at,t1=Date.now()/1000,X=t=>(t-t0)/(t1-t0||1)*700,Y=v=>hi===lo?50:90-(v-lo)/(hi-lo)*80;let d=`M0 ${Y(r[0].price)}`;r.slice(1).forEach(x=>d+=`H${X(x.at)}V${Y(x.price)}`);d+='H700';
+ return `<div style="margin-top:14px"><div class="row sb">${way(w.way)}<span class="sm mut">lowest ${inr(lo)} · highest ${inr(hi)}</span></div><svg viewBox="0 0 700 100" preserveAspectRatio="none" style="width:100%;height:110px;color:var(--acc)" role="img" aria-label="Price history"><path d="${d}" vector-effect="non-scaling-stroke"/></svg><div class="row sb xs mut"><span>${when(t0)}</span><span>now ${inr(r[r.length-1].price)}</span></div></div>`}).join('')||'<p class="mut">No price saved yet.</p>'}<div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-a="close">Close</button></div>`)}
+function csv(){const d=S.data.where,c=v=>{v=String(v??'');if(/^[=+\-@]/.test(v))v="'"+v;return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};const t=['Pincode,City,Area,In stock,Price,Units,Delivery,Store,Note',...d.rows.map(r=>[r.pin,r.city,r.area,r.ok?'yes':r.ok===0?'no':'not checked',r.price,r.qty,r.delivery,r.store,r.note].map(c).join(','))].join('\n');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+t],{type:'text/csv'}));a.download=`${d.scan.pid}_${d.scan.way}_where.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}
+function go(t){S.tab=t;S.q='';S.sig='';$('#v').innerHTML='<div class="card pad"><div class="sk" style="width:40%"></div></div>';if(t==='settings')delete S.data.settings;chrome();load(true)}
+
+document.addEventListener('click',e=>{const t=e.target.closest('[data-tab],[data-shop],[data-a]');if(!t)return;if(t.dataset.tab)return go(t.dataset.tab);if('shop' in t.dataset){S.shop=t.dataset.shop;return draw(true)}
+ const a=t.dataset.a,id=t.dataset.id,p=(S.data.products||[]).find(x=>x.id===id);
+ if(a==='close'){if(t.classList.contains('modal')&&e.target!==t)return;return modal('')}
+ if(a==='theme'){const d=document.documentElement.dataset,n=d.theme==='dark'?'light':'dark';d.theme=n;try{localStorage.setItem('jr_theme',n)}catch(x){}return}
+ if(a==='pause')return act(t,'pause',{on:!S.ov.paused});
+ if(a==='open'){S.open.has(id)?S.open.delete(id):S.open.add(id);return draw(true)}
+ if(a==='edit')return edit(p);if(a==='hist')return hist(p).catch(oops);
+ if(a==='active')return act(t,'edit',{id,active:!p.active},p.active?'Tracking off':'Tracking on');
+ if(a==='check')return act(t,'check',{id},'Checked');
+ if(a==='where'){S.pick=id;S.scan=0;return go('where')}
+ if(a==='delete'){if(confirm('Delete '+id+' and its price history?'))act(t,'delete',{id},'Deleted').then(()=>modal(''));return}
+ if(a==='scan_open'){S.scan=+id;S.hitq='';scrollTo(0,0);return load(true)}
+ if(a==='scan_stop')return act(t,a,{id},'Stopping');if(a==='scan_send')return act(t,a,{id},'Sent to Telegram');
+ if(a==='track_hits'){if(confirm('Replace the pincodes of this product with the ones where it was found?'))act(t,a,{id},d=>`Tracking ${d.n} pincodes`);return}
+ if(a==='csv')return csv();if(a==='list_on')return act(t,'list_edit',{id,active:+t.dataset.on});
+ if(a==='list_delete'){if(confirm('Delete this list and its saved prices?'))act(t,a,{id},'Deleted');return}
+ if(a==='tg_test')return act(t,a,{way:t.dataset.w},'Test sent')});
+document.addEventListener('submit',async e=>{const f=e.target.closest('[data-f]');if(!f)return;e.preventDefault();const b=f.querySelector('button:not([type=button])'),d=Object.fromEntries(new FormData(f)),k=f.dataset.f;
+ if(k==='add'){const r=await act(b,'add',{url:d.url},x=>x.new?'Added. Choose pincodes and switch tracking on.':'Already in your list');if(r){f.reset();draw(true);const p=S.data.products.find(x=>x.id===r.id);if(p)edit(p)}}
+ if(k==='edit'){const p=S.data.products.find(x=>x.id===f.dataset.id),o={id:p.id,pins:d.pins,target:d.target};if(p.shop==='jm')o.ways=new FormData(f).getAll('ways');if(await act(b,'edit',o,'Saved'))modal('')}
+ if(k==='scan'){const r=await act(b,'scan',d,'Search started');if(r){S.scan=r.id;S.pick=d.id;S.hitq='';load(true)}}
+ if(k==='list'){if(await act(b,'list_add',{url:d.url},'List added'))load(true)}
+ if(k==='settings'){if(await act(b,'settings',d,'Settings saved')){delete S.data.settings;load(true)}}});
+let qt;document.addEventListener('input',e=>{const i=e.target,m={fq:'q',hq:'hitq'}[i.id];if(m){S[m]=i.value;clearTimeout(qt);qt=setTimeout(()=>{const at=i.selectionStart,id=i.id;draw(true);const n=document.getElementById(id);if(n){n.focus();n.setSelectionRange(at,at)}},180)}});
+document.addEventListener('change',e=>{if(e.target.id==='si'){S.pick=e.target.value;draw(true)}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')modal('')});
+async function start(){try{S.ov=await get('overview')}catch(e){return e?login():0}frame();go('products')}
+setInterval(()=>{if(S.ov&&!document.hidden&&!$('#modal').innerHTML)load()},4000);start();
+</script></body></html>

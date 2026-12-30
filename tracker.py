@@ -1,0 +1,766 @@
+"""
+tracker.py - the engine: checks stock and price, finds where a product is available, sends Telegram alerts.
+Run:  python3 tracker.py                      (tracker + bot + dashboard)
+      python3 tracker.py test <link> [pin]    (one check, shows every step; sends nothing)
+"""
+import collections
+import datetime
+import html
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_env():
+    path = os.path.join(HERE, ".env")
+    if os.path.exists(path):
+        for line in open(path, encoding="utf-8-sig"):          # Notepad can put a hidden mark at the start
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_env()
+for _s in (sys.stdout, sys.stderr):                           # the Windows console can't print every character of a product name
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace")
+import requests  # noqa: E402
+
+import shops  # noqa: E402
+from shops import LOCATIONS, ShopError, parse_link  # noqa: E402
+
+env = lambda k, d="": os.environ.get(k, d).strip()  # noqa: E731
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+LOG = collections.deque(maxlen=2000)
+SHOP = {"rd": "Reliance Digital", "jm": "JioMart", "jq": "JioMart Quick"}          # rd / jm / jq = the three ways a product can be bought
+
+# setting: (default, lowest, highest, label, hint)
+SETTINGS = {
+    "cycle_s": (20, 5, 3600, "Check every (seconds)", "Pause between two rounds of all active products."),
+    "rps_rd": (6, 0.2, 50, "Reliance Digital speed", "Requests per second."),
+    "rps_jm": (6, 0.2, 50, "JioMart speed", "Requests per second, JioMart and Quick together."),
+    "workers": (12, 1, 100, "Workers", "Checks running at the same time."),
+    "drop_pct": (1, 0, 90, "Price drop alert from (%)", "Smaller drops are saved but not sent."),
+    "repeat_min": (0, 0, 1440, "Repeat stock alert (minutes)", "0 = one alert when it comes in stock. 5 = again every 5 minutes while it stays."),
+    "list_min": (20, 3, 1440, "Check lists every (minutes)", "Whole collections and searches."),
+    "list_drop_pct": (5, 0, 90, "List price drop from (%)", "For products found through a list."),
+    "list_pages": (40, 1, 300, "Pages per list", "Reliance and collections have 12 products a page, JioMart categories 50."),
+}
+
+
+def now_str(t=None):
+    return datetime.datetime.fromtimestamp(t or time.time(), IST).strftime("%d %b %I:%M:%S %p")
+
+
+def log(msg):
+    line = f"{now_str()} | {msg}"
+    LOG.append(line)
+    print(line, flush=True)
+
+
+def inr(n):
+    if n in (None, ""):
+        return "-"
+    s, neg = f"{abs(float(n)):.2f}".rstrip("0").rstrip("."), float(n) < 0
+    whole, _, dec = s.partition(".")
+    if len(whole) > 3:
+        whole = re.sub(r"(?<=\d)(?=(\d\d)+$)", ",", whole[:-3]) + "," + whole[-3:]
+    return ("-" if neg else "") + "₹" + whole + ("." + dec if dec else "")
+
+
+def place_name(pin):
+    r = LOCATIONS.get(str(pin))
+    return f"{pin} {r[2]}, {r[1]}" if r and r[2] and r[2] != r[1] else f"{pin} {r[1]}" if r else str(pin)
+
+
+def read_pins(text):
+    """Pincodes in any text; 'delhi' style city names work too. -> (pins, words not understood)"""
+    pins, bad = [], []
+    for w in re.split(r"[,;\n]+", str(text or "")):
+        w = w.strip()
+        if not w:
+            continue
+        found = re.findall(r"(?<!\d)[1-8]\d{5}(?!\d)", w)
+        city = [] if found else [p for p, r in LOCATIONS.items() if r[1].lower() == w.lower()]
+        if not found and not city:
+            bad.append(w)
+        pins += [p for p in found + city if p not in pins]
+    return list(dict.fromkeys(pins)), bad
+
+
+# ============================================================ database
+class DB:
+    def __init__(self, path):
+        self.c, self.lock = sqlite3.connect(path, check_same_thread=False), threading.RLock()
+        self.c.row_factory = sqlite3.Row
+        self.c.executescript("""
+        PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+        CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY, shop TEXT, slug TEXT, url TEXT, title TEXT, image TEXT, aff TEXT, extra TEXT DEFAULT '{}', ways TEXT, pins TEXT DEFAULT '[]',
+            target REAL, active INT DEFAULT 0, created REAL, checked REAL, error TEXT, UNIQUE(shop, slug));
+        CREATE TABLE IF NOT EXISTS state(pid TEXT, way TEXT, pin TEXT, available INT, price REAL, mrp REAL, qty INT, delivery TEXT, store TEXT, since REAL, checked REAL, misses INT DEFAULT 0, sent REAL,
+            PRIMARY KEY(pid, way, pin));
+        CREATE TABLE IF NOT EXISTS best(pid TEXT, way TEXT, base REAL, low REAL, low_at REAL, hit INT DEFAULT 0, PRIMARY KEY(pid, way));
+        CREATE TABLE IF NOT EXISTS prices(pid TEXT, way TEXT, at REAL, price REAL);
+        CREATE INDEX IF NOT EXISTS ix_prices ON prices(pid, way, at);
+        CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY, at REAL, kind TEXT, pid TEXT, way TEXT, title TEXT, text TEXT, url TEXT, sent INT);
+        CREATE TABLE IF NOT EXISTS places(pin TEXT PRIMARY KEY, data TEXT);
+        CREATE TABLE IF NOT EXISTS quick(id TEXT, dept TEXT, name TEXT, city TEXT, pin TEXT, lat REAL, lon REAL, open TEXT, close TEXT, seen REAL, PRIMARY KEY(id, dept));
+        CREATE TABLE IF NOT EXISTS scans(id INTEGER PRIMARY KEY, pid TEXT, way TEXT, scope TEXT, at REAL, done_at REAL, total INT, done INT DEFAULT 0, errors INT DEFAULT 0, found INT DEFAULT 0, status TEXT);
+        CREATE TABLE IF NOT EXISTS hits(scan INT, pin TEXT, city TEXT, available INT, price REAL, qty INT, delivery TEXT, store TEXT, note TEXT, PRIMARY KEY(scan, pin));
+        CREATE TABLE IF NOT EXISTS lists(id INTEGER PRIMARY KEY, shop TEXT, url TEXT UNIQUE, name TEXT, active INT DEFAULT 1, checked REAL, items INT DEFAULT 0, error TEXT);
+        CREATE TABLE IF NOT EXISTS list_items(list INT, slug TEXT, title TEXT, url TEXT, image TEXT, price REAL, mrp REAL, base REAL, low REAL, prev REAL, changed REAL, seen REAL, PRIMARY KEY(list, slug));
+        CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+        """)
+        self.run("UPDATE scans SET status='stopped' WHERE status='running'")
+
+    def run(self, q, *a):
+        with self.lock, self.c:
+            return self.c.execute(q, a)
+
+    def all(self, q, *a):
+        with self.lock:
+            return [dict(r) for r in self.c.execute(q, a).fetchall()]
+
+    def one(self, q, *a):
+        with self.lock:
+            r = self.c.execute(q, a).fetchone()
+        return dict(r) if r else None
+
+
+# ============================================================ engine
+class Engine:
+    def __init__(self, db_path=None):
+        self.db = DB(db_path or os.path.join(HERE, "radar.db"))
+        self.paused = (self.db.one("SELECT v FROM settings WHERE k='paused'") or {}).get("v") == "1"
+        rd = shops.Client("rd", proxy=env("RELIANCE_PROXY") or env("PROXY"), log=log)
+        jm = shops.Client("jm", proxy=env("JIOMART_PROXY") or env("PROXY"), log=log)
+        self.clients = {"rd": rd, "jm": jm}
+        places = {r["pin"]: json.loads(r["data"]) for r in self.db.all("SELECT * FROM places")}
+        self.rd, self.jm = shops.Reliance(rd), shops.JioMart(jm, places, lambda p: self.db.run("INSERT OR REPLACE INTO places VALUES(?,?)", p["pin"], json.dumps(p)))
+        self.stop_scan, self.scan_lock, self.add_lock, self.rd_info = set(), threading.Lock(), threading.Lock(), {}
+        self.gates = {}
+        self.started, self.round = time.time(), {}
+        self.outbox, self.wake, self._seen_quick = collections.deque(), threading.Event(), set()
+        self.apply()
+
+    # ---- settings
+    def get(self, k):
+        r = self.db.one("SELECT v FROM settings WHERE k=?", k)
+        try:
+            return float(r["v"]) if r else SETTINGS[k][0]
+        except ValueError:
+            return SETTINGS[k][0]
+
+    def set(self, k, v):
+        _, lo, hi = SETTINGS[k][:3]
+        self.db.run("INSERT OR REPLACE INTO settings VALUES(?,?)", k, str(max(lo, min(hi, float(v)))))
+        self.apply()
+
+    def apply(self):
+        self.clients["rd"].rps, self.clients["jm"].rps = self.get("rps_rd"), self.get("rps_jm")
+
+    def pause(self, on):
+        self.paused = bool(on)
+        self.db.run("INSERT OR REPLACE INTO settings VALUES('paused',?)", "1" if on else "0")
+        log("tracking " + ("paused" if on else "running"))
+        self.wake.set()
+
+    # ---- products
+    def product(self, pid):
+        p = self.db.one("SELECT * FROM products WHERE id=?", str(pid or "").strip().upper())
+        if p:
+            p["pins"], p["ways"], p["extra"] = json.loads(p["pins"]), p["ways"].split(","), json.loads(p["extra"] or "{}")
+        return p
+
+    def products(self):
+        return [self.product(r["id"]) for r in self.db.all("SELECT id FROM products ORDER BY created DESC")]
+
+    def add(self, text):
+        """-> (product, is it new). The shop is asked first, so a wrong link is never saved."""
+        k = parse_link(text)
+        if not k or k["kind"] != "product":
+            raise ValueError("Send a product link from reliancedigital.in or jiomart.com (it has /product/ in it).")
+        with self.add_lock:
+            old = self.db.one("SELECT id FROM products WHERE shop=? AND slug=?", k["shop"], k["slug"])
+            if old:
+                return self.product(old["id"]), False
+            info = (self.rd if k["shop"] == "rd" else self.jm).info(k["slug"])
+            if info is None:
+                raise ValueError(f"{SHOP[k['shop']]} has no such product. Open it on the site and copy the link again.")
+            if k["shop"] == "rd" and not info["article"]:
+                raise ValueError("Reliance Digital gave no article number for this product, so its stock can't be checked.")
+            pre = "RD" if k["shop"] == "rd" else "JM"
+            n = max([int(r["id"][2:]) for r in self.db.all("SELECT id FROM products WHERE id LIKE ?", pre + "%")] + [0]) + 1
+            pid = f"{pre}{n:03d}"
+            pins, _ = read_pins(env("DEFAULT_PINCODES", "125001"))
+            self.db.run("INSERT INTO products(id,shop,slug,url,title,image,aff,extra,ways,pins,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)", pid, k["shop"], k["slug"], k["url"],
+                        clean_title(info["title"] or k["slug"].replace("-", " ").title()), info["image"], affiliate(k["url"]), json.dumps({x: info.get(x) for x in ("article", "size")}),
+                        "rd" if k["shop"] == "rd" else "jm,jq", json.dumps(pins), time.time())
+        log(f"added {pid} {info['title']}")
+        return self.product(pid), True
+
+    def edit(self, pid, pins=None, ways=None, target=False, active=None):
+        p = self.product(pid)
+        if not p:
+            raise ValueError(f"{pid} not found.")
+        if pins is not None:
+            if not pins:
+                raise ValueError("Give at least one pincode.")
+            self.db.run("UPDATE products SET pins=? WHERE id=?", json.dumps(pins), p["id"])
+            keep = ",".join("?" * len(pins))
+            self.db.run(f"DELETE FROM state WHERE pid=? AND pin NOT IN ({keep})", p["id"], *pins)
+        if ways is not None:
+            ways = [w for w in (["rd"] if p["shop"] == "rd" else ["jm", "jq"]) if w in ways]
+            if not ways:
+                raise ValueError("Choose JioMart, Quick or both.")
+            self.db.run("UPDATE products SET ways=? WHERE id=?", ",".join(ways), p["id"])
+            self.db.run(f"DELETE FROM state WHERE pid=? AND way NOT IN ({','.join('?' * len(ways))})", p["id"], *ways)
+        if target is not False:
+            self.db.run("UPDATE products SET target=? WHERE id=?", float(target) if target else None, p["id"])
+            self.db.run("UPDATE best SET hit=0 WHERE pid=?", p["id"])
+        if active is not None:
+            self.db.run("UPDATE products SET active=? WHERE id=?", int(active), p["id"])
+            if active:                                        # a fresh start: what is in stock right now is announced once
+                self.db.run("DELETE FROM state WHERE pid=?", p["id"])
+                self.wake.set()
+        return self.product(p["id"])
+
+    def delete(self, pid):
+        for t in ("state", "best", "prices"):
+            self.db.run(f"DELETE FROM {t} WHERE pid=?", pid)
+        self.db.run("DELETE FROM products WHERE id=?", pid)
+
+    # ---- checking
+    def rd_product(self, p, keep=60):
+        """Price and Buy switch of a Reliance product: one call for all its pincodes."""
+        with self.add_lock:
+            gate = self.gates.setdefault(p["slug"], threading.Lock())
+        with gate:                                            # many pincodes start together: only the first one asks
+            m = self.rd_info.get(p["slug"])
+            if m and time.time() - m[0] < keep:
+                return m[1]
+            i = self.rd.info(p["slug"])
+            if i is None:
+                raise ShopError("the product page is gone (404)")
+            self.rd_info[p["slug"]] = (time.time(), i)
+        if i["title"] and (clean_title(i["title"]) != p["title"] or (i["image"] and i["image"] != p["image"])):
+            self.db.run("UPDATE products SET title=?, image=COALESCE(?,image) WHERE id=?", clean_title(i["title"]), i["image"], p["id"])
+        return i
+
+    def look(self, way, ps, pin):
+        """Checks products ps at one pincode, one way of buying. -> {pid: row}; a row of None = no Quick store there."""
+        if way == "rd":
+            out = {}
+            for p in ps:
+                i = self.rd_product(p)
+                r = self.rd.stock(i["article"] or p["extra"].get("article"), pin)
+                r.update(price=i["price"], mrp=i["mrp"], available=r["available"] and i["buy"])
+                out[p["id"]] = r
+            return out
+        got = self.jm.prices([(p["slug"], p["extra"].get("size") or "OS") for p in ps], pin, way == "jq")
+        if way == "jq":
+            self.save_quick(pin)
+        return {p["id"]: (got or {}).get(p["slug"]) for p in ps}
+
+    def save_quick(self, pin):
+        for s in (self.jm.quick.get(str(pin)) or (0, []))[1]:
+            if (s["id"], s["dept"]) not in self._seen_quick:
+                self._seen_quick.add((s["id"], s["dept"]))
+                self.db.run("INSERT OR REPLACE INTO quick VALUES(?,?,?,?,?,?,?,?,?,?)", s["id"], s["dept"] or "", s["name"], s["city"], s["pin"], s["lat"], s["lon"], s["open"], s["close"], time.time())
+
+    def check(self, ps, workers=None):
+        """One round. Every pincode is one job; JioMart takes 10 products in one call. Alerts go out after the round, one per product."""
+        jobs, fresh = [], collections.defaultdict(list)
+        by = collections.defaultdict(list)
+        for p in ps:
+            for w in p["ways"]:
+                for pin in p["pins"]:
+                    by[(w, pin)].append(p)
+        for (w, pin), group in by.items():
+            size = 1 if w == "rd" else 10
+            jobs += [(w, group[i:i + size], pin) for i in range(0, len(group), size)]
+        lock, bad = threading.Lock(), {}
+
+        def one(job):
+            w, group, pin = job
+            try:
+                got = self.look(w, group, pin)
+            except ShopError as e:
+                with lock:
+                    for p in group:
+                        bad[p["id"]] = f"{SHOP[w]}, {pin}: {e}"
+                return
+            except Exception as e:
+                log(f"[error] {w} {pin}: {e!r}")
+                with lock:
+                    for p in group:
+                        bad[p["id"]] = f"{SHOP[w]}, {pin}: {type(e).__name__}"
+                return
+            with lock:
+                for p in group:
+                    fresh[(p["id"], w)].append((pin, got.get(p["id"])))
+        with ThreadPoolExecutor(int(workers or self.get("workers"))) as ex:
+            list(ex.map(one, jobs))
+        for p in ps:
+            self.db.run("UPDATE products SET checked=?, error=? WHERE id=?", time.time(), bad.get(p["id"]), p["id"])
+            q = self.product(p["id"])
+            for w in p["ways"]:
+                if q and fresh.get((p["id"], w)):
+                    self.settle(q, w, fresh[(p["id"], w)])
+        return len(jobs), len(bad)
+
+    def settle(self, p, w, rows):
+        """Saves one product's new answers and decides which alerts to send."""
+        now, back, repeat = time.time(), [], self.get("repeat_min") * 60
+        for pin, r in rows:
+            old = self.db.one("SELECT * FROM state WHERE pid=? AND way=? AND pin=?", p["id"], w, pin)
+            r = r or shops.row(delivery="No Quick store here")
+            ok, miss, sent, since = r["available"], 0, (old or {}).get("sent"), (old or {}).get("since") or now
+            if old and old["available"] and not ok and not old["misses"]:
+                self.db.run("UPDATE state SET misses=1, checked=? WHERE pid=? AND way=? AND pin=?", now, p["id"], w, pin)      # one odd answer does not count as sold out
+                continue
+            if not old or bool(old["available"]) != ok:
+                since = now
+            if ok and p["active"] and (not old or not old["available"] or (repeat and now - (sent or 0) >= repeat)):
+                back.append((pin, r))
+                sent = now
+            self.db.run("INSERT OR REPLACE INTO state VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", p["id"], w, pin, int(ok), r["price"] or (old or {}).get("price"), r["mrp"] or (old or {}).get("mrp"), r["qty"], r["delivery"], r["store_name"] or r["store"], since, now, miss, sent)
+        live = self.db.all("SELECT * FROM state WHERE pid=? AND way=? AND available=1 AND price IS NOT NULL ORDER BY price", p["id"], w)
+        price = live[0]["price"] if live else None
+        drop, new_hit = None, False
+        if price:
+            b = self.db.one("SELECT * FROM best WHERE pid=? AND way=?", p["id"], w)
+            last = self.db.one("SELECT price FROM prices WHERE pid=? AND way=? ORDER BY at DESC LIMIT 1", p["id"], w)
+            if not last or last["price"] != price:
+                self.db.run("INSERT INTO prices VALUES(?,?,?,?)", p["id"], w, now, price)
+            # the reference only goes UP when no pincode has the lower price any more; a cheap pincode that sells out for a while is not a price rise
+            known = self.db.one("SELECT MIN(price) m FROM state WHERE pid=? AND way=? AND price IS NOT NULL AND (available=1 OR since>?)", p["id"], w, now - 3 * 86400)["m"]
+            base, low, low_at, hit = (b["base"], b["low"], b["low_at"], b["hit"]) if b else (price, price, now, 0)
+            if known > base:
+                base = known
+            elif price < base and (base - price) / base * 100 >= self.get("drop_pct"):
+                drop, base = (base, price, low, low_at), price
+            at_target = bool(p["target"] and price <= p["target"])
+            new_hit = at_target and not hit
+            if price < low:
+                low, low_at = price, now
+            self.db.run("INSERT OR REPLACE INTO best VALUES(?,?,?,?,?,?)", p["id"], w, base, low, low_at, int(at_target))
+        if not p["active"]:
+            return
+        if drop:                                              # one message per round: it already names every pincode that has it
+            self.alert("drop", p, w, live, drop=drop, target=new_hit)
+        elif back:
+            self.alert("stock", p, w, [dict(r, pin=pin) for pin, r in back], target=new_hit)
+        elif new_hit:
+            self.alert("target", p, w, live)
+
+    # ---- alerts
+    def alert(self, kind, p, w, rows, drop=None, target=False):
+        e = lambda s: html.escape(str(s))  # noqa: E731
+        head = {"stock": "🟢 <b>STOCK ALERT: ", "drop": "📉 <b>PRICE DROP: ", "target": "🎯 <b>TARGET PRICE: "}[kind] + SHOP[w] + "</b>"
+        price, mrp = min((r["price"] for r in rows if r["price"]), default=None), next((r["mrp"] for r in rows if r["mrp"]), None)
+        t = [head, "", f"📦 <b>{e(p['title'])}</b>", f"🆔 <code>{p['id']}</code>"]
+        if drop:
+            was, new, low_, low_at = drop
+            t.append(f"💰 <b>{inr(new)}</b> (was {inr(was)}, down {inr(was - new)} / {(was - new) / was * 100:.0f}%)")
+            t.append("🏆 Lowest price so far" if new <= low_ else f"📊 Lowest so far: {inr(low_)} on {now_str(low_at)[:6]}")
+        elif price:
+            t.append(f"💰 {inr(price)}" + (f"  (MRP {inr(mrp)}, {(1 - price / mrp) * 100:.0f}% off)" if mrp and mrp > price else ""))
+        if kind == "target" or target:
+            t.append(f"🎯 Your target: {inr(p['target'])}")
+        for r in rows[:15]:
+            t.append(f"📍 {e(place_name(r['pin']))}" + (f" · {inr(r['price'])}" if r["price"] and r["price"] != price else "") + (f" · {r['qty']} left" if r["qty"] and w != "rd" else "") + (f"\n🚚 {e(r['delivery'])}" if r["delivery"] else ""))
+        if len(rows) > 15:
+            t.append(f"… and {len(rows) - 15} more pincodes")
+        t += ["", f"🔗 {e(p['aff'] or p['url'])}"]
+        self.push(kind, p["id"], w, p["title"], "\n".join(t), p["url"])
+
+    def push(self, kind, pid, w, title, text, url):
+        r = self.db.run("INSERT INTO alerts(at,kind,pid,way,title,text,url,sent) VALUES(?,?,?,?,?,?,?,0)", time.time(), kind, pid, w, title, text, url)
+        self.outbox.append((r.lastrowid, w, text))
+        log(f"[{kind}] {SHOP[w]} {pid or ''} {title}")
+
+    # ---- where is it available?
+    def scan(self, pid, way, scope):
+        p = self.product(pid)
+        if not p or way not in ("rd", "jm", "jq") or (way == "rd") != (p["shop"] == "rd"):
+            raise ValueError("Choose a product and a shop that sells it.")
+        scope = (scope or "all").strip()
+        pins, bad = (list(LOCATIONS), []) if scope.lower() == "all" else read_pins(scope)
+        if not pins:
+            raise ValueError("No pincode or city understood" + (": " + ", ".join(bad[:5]) if bad else "") + ".")
+        with self.scan_lock:
+            if self.db.one("SELECT 1 FROM scans WHERE status='running' AND pid=? AND way=?", p["id"], way):
+                raise ValueError("A search for this product is already running.")
+            sid = self.db.run("INSERT INTO scans(pid,way,scope,at,total,status) VALUES(?,?,?,?,?,'running')", p["id"], way, "All India" if scope.lower() == "all" else scope[:200], time.time(), len(pins)).lastrowid
+        threading.Thread(target=self._scan, args=(sid, p, way, pins), daemon=True).start()
+        return sid
+
+    def _scan(self, sid, p, way, pins):
+        log(f"[where] {p['id']} {SHOP[way]}: {len(pins)} pincodes")
+
+        def one(pin):
+            if sid in self.stop_scan:
+                return
+            city = (LOCATIONS.get(pin) or [0, ""])[1]
+            try:
+                r, note = self.look(way, [p], pin)[p["id"]], ""
+                if r is None:
+                    r, note = shops.row(), "No Quick store" if way == "jq" else "Pincode not served"
+                self.db.run("INSERT OR REPLACE INTO hits VALUES(?,?,?,?,?,?,?,?,?)", sid, pin, city, int(r["available"]), r["price"], r["qty"], r["delivery"], r["store_name"] or r["store"], note)
+                self.db.run("UPDATE scans SET done=done+1, found=found+? WHERE id=?", int(r["available"]), sid)
+            except Exception as e:
+                self.db.run("INSERT OR REPLACE INTO hits VALUES(?,?,?,NULL,NULL,NULL,NULL,NULL,?)", sid, pin, city, str(e)[:120])
+                self.db.run("UPDATE scans SET done=done+1, errors=errors+1 WHERE id=?", sid)
+        try:
+            with ThreadPoolExecutor(int(self.get("workers"))) as ex:
+                list(ex.map(one, pins))
+        finally:
+            self.db.run("UPDATE scans SET status=?, done_at=? WHERE id=?", "stopped" if sid in self.stop_scan else "done", time.time(), sid)
+            self.stop_scan.discard(sid)
+            s = self.db.one("SELECT * FROM scans WHERE id=?", sid)
+            log(f"[where] {p['id']} {SHOP[way]}: in stock at {s['found']} of {s['done']} pincodes, {s['errors']} failed")
+
+    def scan_text(self, sid):
+        s = self.db.one("SELECT * FROM scans WHERE id=?", sid)
+        p = self.product(s["pid"]) or {"title": s["pid"], "id": s["pid"], "url": ""}
+        rows = self.db.all("SELECT * FROM hits WHERE scan=? AND available=1 ORDER BY city, pin", sid)
+        t = [f"📍 <b>WHERE AVAILABLE: {SHOP[s['way']]}</b>", "", f"📦 <b>{html.escape(p['title'])}</b>", f"🆔 <code>{p['id']}</code>",
+             f"✅ In stock at <b>{s['found']}</b> of {s['done'] - s['errors']} pincodes checked" + (f" ({s['errors']} could not be checked)" if s["errors"] else "")]
+        prices = [r["price"] for r in rows if r["price"]]
+        if prices:
+            t.append(f"💰 {inr(min(prices))}" + (f" to {inr(max(prices))}" if max(prices) != min(prices) else ""))
+        t.append("")
+        by = collections.defaultdict(list)
+        for r in rows:
+            by[r["city"] or "Other"].append(r["pin"])
+        for city, pins in sorted(by.items(), key=lambda x: -len(x[1]))[:40]:
+            t.append(f"<b>{html.escape(city)}</b>: " + ", ".join(pins[:8]) + (f" +{len(pins) - 8}" if len(pins) > 8 else ""))
+        if len(by) > 40:
+            t.append(f"… and {len(by) - 40} more cities (full list on the dashboard)")
+        return "\n".join(t)
+
+    # ---- lists: price drops across a whole collection / category / search
+    def add_list(self, text):
+        k = parse_link(text)
+        if not k or k["kind"] != "list":
+            raise ValueError("Paste a /collection/… link, or a /products?… link (category or search), from either site.")
+        if self.db.one("SELECT 1 FROM lists WHERE url=?", k["url"]):
+            raise ValueError("This list is already added.")
+        rows, _ = (self.rd if k["shop"] == "rd" else self.jm).listing(k["url"], None)
+        if not rows:
+            raise ValueError("The shop returned no products for this link.")
+        name = (k["slug"] or re.sub(r"[?&]?(\w+)=", r" ", k["url"].split("?", 1)[-1])).replace("-", " ").replace("+", " ").replace("%20", " ").strip()
+        name = re.sub(r"\s+sku$", "", name, flags=re.I).title()[:80]
+        i = self.db.run("INSERT INTO lists(shop,url,name) VALUES(?,?,?)", k["shop"], k["url"], name).lastrowid
+        self.wake_lists.set()
+        return i
+
+    wake_lists = threading.Event()
+
+    def check_list(self, L):
+        shop, page, seen, drops, now = self.rd if L["shop"] == "rd" else self.jm, None, set(), [], time.time()
+        first = not L["checked"]
+        for _ in range(int(self.get("list_pages"))):
+            rows, page = shop.listing(L["url"], page)
+            new = [r for r in rows if r["slug"] not in seen]
+            for r in new:
+                seen.add(r["slug"])
+                o = self.db.one("SELECT * FROM list_items WHERE list=? AND slug=?", L["id"], r["slug"])
+                base, low, prev, changed = (o["base"], o["low"], o["prev"], o["changed"]) if o else (r["price"], r["price"], None, None)
+                if o and o["price"] != r["price"]:
+                    prev, changed = o["price"], now
+                if r["price"] > base:
+                    base = r["price"]
+                elif r["price"] < base and (base - r["price"]) / base * 100 >= self.get("list_drop_pct"):
+                    if r["ok"]:
+                        drops.append((r, base, low))
+                    base = r["price"]
+                self.db.run("INSERT OR REPLACE INTO list_items VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", L["id"], r["slug"], clean_title(r["title"]), r["url"], r["image"], r["price"], r["mrp"], base, min(low, r["price"]), prev, changed, now)
+            if not page or not new:                           # a page with nothing new = the end (or the shop repeats itself)
+                break
+        self.db.run("UPDATE lists SET checked=?, items=?, error=NULL WHERE id=?", time.time(), len(seen), L["id"])
+        drops.sort(key=lambda d: (d[0]["price"] - d[1]) / d[1])
+        for r, was, low in ([] if first else drops[:10]):
+            e = html.escape
+            self.push("drop", None, L["shop"], clean_title(r["title"]), "\n".join([
+                f"📉 <b>PRICE DROP: {SHOP[L['shop']]}</b>", "", f"📦 <b>{e(clean_title(r['title']))}</b>",
+                f"💰 <b>{inr(r['price'])}</b> (was {inr(was)}, down {inr(was - r['price'])} / {(was - r['price']) / was * 100:.0f}%)",
+                "🏆 Lowest price so far" if r["price"] <= low else f"📊 Lowest so far: {inr(low)}", f"🗂 {e(L['name'])}", "", f"🔗 {e(affiliate(r['url']))}"]), r["url"])
+        if len(drops) > 10 and not first:
+            self.push("drop", None, L["shop"], f"{len(drops) - 10} more drops in {L['name']}", f"📉 {len(drops) - 10} more price drops in <b>{html.escape(L['name'])}</b>. See them on the dashboard, Price drops page.", L["url"])
+        log(f"[list] {L['name']}: {len(seen)} products, {len(drops)} drops" + (" (first round, prices saved)" if first else ""))
+
+    # ---- loops
+    def loop(self, shop):
+        while True:
+            self.wake.clear()
+            t0, ps = time.time(), [p for p in self.products() if p["active"] and p["shop"] == shop]
+            if ps and not self.paused:
+                try:
+                    n, bad = self.check(ps)
+                    self.round[shop] = {"at": time.time(), "took": round(time.time() - t0, 1), "products": len(ps), "calls": n, "failed": bad}
+                    log(f"[{SHOP[shop]}] {len(ps)} products, {n} calls, {time.time() - t0:.1f}s" + (f", {bad} products with a failed check: {self.clients[shop].stats['last_error']}" if bad else ""))
+                except Exception as e:
+                    log(f"[error] {shop} round: {e!r}")
+            self.wake.wait(max(1.0, self.get("cycle_s") - (time.time() - t0)))
+
+    def list_loop(self):
+        while True:
+            self.wake_lists.clear()
+            for L in self.db.all("SELECT * FROM lists WHERE active=1"):
+                if self.paused or (L["checked"] and time.time() - L["checked"] < self.get("list_min") * 60):
+                    continue
+                try:
+                    self.check_list(L)
+                except Exception as e:
+                    self.db.run("UPDATE lists SET error=? WHERE id=?", str(e)[:200] or type(e).__name__, L["id"])
+                    log(f"[list] {L['name']}: {e}")
+            self.db.run("DELETE FROM alerts WHERE at<?", time.time() - 60 * 86400)
+            self.db.run("DELETE FROM hits WHERE scan IN (SELECT id FROM scans WHERE at<?)", time.time() - 30 * 86400)
+            self.wake_lists.wait(30)
+
+    def send_loop(self):
+        tries = 0
+        while True:
+            if not self.outbox:
+                time.sleep(0.5)
+                continue
+            aid, w, text = self.outbox[0]
+            ok, wait = tg_group(w, text)
+            tries = tries + 1 if wait else 0
+            if wait and tries < 60:
+                time.sleep(min(60, wait))
+                continue                                      # Telegram asked to slow down: the same message again, nothing is lost
+            self.outbox.popleft()
+            if ok:
+                self.db.run("UPDATE alerts SET sent=1 WHERE id=?", aid)
+            time.sleep(1.1)
+
+
+# ============================================================ links and titles
+def clean_title(t):
+    return re.sub(r"\s*,?\s*Mobile Phone\s*$", "", str(t or ""), flags=re.I).strip(" ,") or "Product"
+
+
+def affiliate(url):
+    """EarnKaro link; the normal link when there is no token or EarnKaro does not answer."""
+    if not env("EARNKARO_TOKEN"):
+        return url
+    try:
+        r = requests.post("https://ekaro-api.affiliaters.in/api/converter/public", json={"deal": url, "convert_option": "convert_only"}, headers={"Authorization": "Bearer " + env("EARNKARO_TOKEN")}, timeout=20)
+        d = r.json()
+        m = re.search(r"https?://\S+", d["data"]) if isinstance(d.get("data"), str) else None
+        got = m.group(0) if m else next((v for v in (shops.find(d, k) for k in ("convertedLink", "converted_link", "affiliate_link", "short_url")) if isinstance(v, str) and v.startswith("http")), None)
+        if got:
+            return got
+        log(f"[earnkaro] no link in the answer: {str(d)[:150]}")
+    except Exception as e:
+        log(f"[earnkaro] {type(e).__name__}")
+    return url
+
+
+# ============================================================ telegram
+def tg(token, method, payload, timeout=20):
+    try:
+        return requests.post(f"https://api.telegram.org/bot{token}/{method}", json=payload, timeout=timeout).json()
+    except Exception as e:
+        return {"ok": False, "description": type(e).__name__}      # never the full error: it would print the token
+
+
+def tg_target(w):
+    """Token, chat and topic for a shop. Quick uses JioMart's when it has none of its own."""
+    k = {"rd": "RD", "jm": "JM", "jq": "QUICK"}[w]
+    g = lambda n: env(f"{k}_{n}") or (env(f"JM_{n}") if w == "jq" else "")  # noqa: E731
+    return g("BOT_TOKEN"), g("CHAT_ID"), g("TOPIC_ID")
+
+
+def tg_group(w, text):
+    """-> (sent, seconds to wait before trying again)"""
+    token, chat, topic = tg_target(w)
+    if not (token and chat):
+        return False, 0
+    body = {"chat_id": chat, "text": text[:4000], "parse_mode": "HTML", "disable_web_page_preview": True}
+    if topic.isdigit() and int(topic):
+        body["message_thread_id"] = int(topic)
+    r = tg(token, "sendMessage", body)
+    if not r.get("ok"):
+        wait = (r.get("parameters") or {}).get("retry_after")
+        if wait or "error_code" not in r:                     # no error code = Telegram was not reached
+            return False, wait or 10
+        log(f"[telegram] not sent: {r.get('description')}")
+    return bool(r.get("ok")), 0
+
+
+HELP = """🤖 <b>Jio Radar</b>
+
+Send a product link from JioMart or Reliance Digital, then:
+
+/add JM001 125001,110001 - start tracking (pincodes or a city)
+/remove JM001 - stop tracking
+/check JM001 - check it now
+/where JM001 - all India: where is it available
+/where JM001 delhi - only one city or some pincodes
+/target JM001 15000 - alert at this price (0 = off)
+/quick JM001 on - JioMart Quick too (on / off / only)
+/list - all products
+/active - what is being tracked"""
+
+
+class Bot(threading.Thread):
+    def __init__(self, eng, token):
+        super().__init__(daemon=True)
+        self.e, self.token, self.wait = eng, token, {}
+
+    def say(self, chat, text):
+        for i in range(0, len(text), 3900):
+            r = tg(self.token, "sendMessage", {"chat_id": chat, "text": text[i:i + 3900], "parse_mode": "HTML", "disable_web_page_preview": True})
+            if not r.get("ok"):
+                tg(self.token, "sendMessage", {"chat_id": chat, "text": re.sub(r"<[^>]+>", "", text[i:i + 3900])})
+
+    def run(self):
+        off = 0
+        while True:
+            r = tg(self.token, "getUpdates", {"offset": off, "timeout": 25, "allowed_updates": ["message"]}, 35)
+            if not r.get("ok"):
+                log(f"[telegram] bot: {r.get('description')}")
+                time.sleep(10)
+                continue
+            for u in r["result"]:
+                off = u["update_id"] + 1
+                m = u.get("message") or {}
+                if (m.get("chat") or {}).get("type") == "private" and m.get("text"):
+                    threading.Thread(target=self.handle, args=(m["chat"]["id"], m["text"].strip()), daemon=True).start()
+
+    def handle(self, chat, text):
+        admins = re.findall(r"\d+", env("TELEGRAM_ADMINS"))
+        if str(chat) not in admins:
+            return self.say(chat, f"Your Telegram id is <code>{chat}</code>. Add it to TELEGRAM_ADMINS in .env to use this bot.")
+        try:
+            self.command(chat, text)
+        except (ValueError, ShopError) as e:
+            self.say(chat, f"❌ {html.escape(str(e))}")
+        except Exception as e:
+            log(f"[error] bot: {e!r}")
+            self.say(chat, "❌ Something went wrong. Details are in the log.")
+
+    def command(self, chat, text):
+        w, E = text.split(), self.e
+        cmd, a = w[0].split("@")[0].lower(), w[1:]
+        if not cmd.startswith("/"):
+            k = parse_link(text)
+            if not k:
+                if chat in self.wait:
+                    pins, bad = read_pins(text)
+                    if pins:
+                        p = E.edit(self.wait.pop(chat), pins=pins, active=True)
+                        return self.say(chat, f"✅ {p['id']} is tracked at {len(p['pins'])} pincodes." + (f"\nNot understood: {html.escape(', '.join(bad))}" if bad else ""))
+                return self.say(chat, HELP)
+            if k["kind"] == "list":
+                E.add_list(text)
+                return self.say(chat, "✅ List added. Prices are saved in the first round, then every drop is sent.")
+            p, new = E.add(text)
+            self.wait[chat] = p["id"]
+            return self.say(chat, f"{'✅ Saved' if new else 'ℹ️ Already saved'}\n📦 <b>{html.escape(p['title'])}</b>\n🆔 <code>{p['id']}</code>\n\n📍 Reply with pincodes or a city to start tracking.\nOr /where {p['id']} to see where it is available.")
+        if cmd in ("/start", "/help"):
+            return self.say(chat, HELP)
+        if cmd in ("/list", "/product", "/products", "/active"):
+            ps = [p for p in E.products() if cmd != "/active" or p["active"]]
+            return self.say(chat, "\n\n".join(f"{'🟢' if p['active'] else '⚪'} <code>{p['id']}</code> {html.escape(p['title'])}\n📍 {len(p['pins'])} pincodes · {', '.join(SHOP[x] for x in p['ways'])}" for p in ps) or "📭 Nothing here yet. Send a product link.")
+        p = E.product(a[0]) if a else None
+        if cmd not in ("/add", "/remove", "/check", "/where", "/target", "/quick"):
+            return self.say(chat, HELP)
+        if not p:
+            raise ValueError(f"{a[0].upper()} not found. /list shows all products." if a else f"Usage: {cmd} JM001")
+        rest = " ".join(a[1:])
+        if cmd == "/add":
+            pins, bad = read_pins(rest.replace(" ", ",") if re.fullmatch(r"[\d ,]+", rest) else rest)
+            if rest and not pins:
+                raise ValueError("Not understood: " + ", ".join(bad))
+            p = E.edit(p["id"], pins=pins or None, active=True)
+            self.wait.pop(chat, None)
+            return self.say(chat, f"✅ <b>{p['id']}</b> is being tracked\n📦 {html.escape(p['title'])}\n📍 {', '.join(p['pins'][:20])}{' …' if len(p['pins']) > 20 else ''}\n🛒 {', '.join(SHOP[x] for x in p['ways'])}")
+        if cmd == "/remove":
+            E.edit(p["id"], active=False)
+            return self.say(chat, f"⛔ {p['id']} is no longer checked.")
+        if cmd == "/target":
+            v = re.sub(r"[^\d.]", "", rest)
+            p = E.edit(p["id"], target=float(v or 0))
+            return self.say(chat, f"🎯 {p['id']}: " + (f"alert at {inr(p['target'])} or less." if p["target"] else "target removed."))
+        if cmd == "/quick":
+            if p["shop"] != "jm" or rest.lower() not in ("on", "off", "only"):
+                raise ValueError("Usage: /quick JM001 on | off | only (JioMart products)")
+            p = E.edit(p["id"], ways={"on": ["jm", "jq"], "off": ["jm"], "only": ["jq"]}[rest.lower()])
+            return self.say(chat, f"🛒 {p['id']}: {', '.join(SHOP[x] for x in p['ways'])}")
+        if cmd == "/check":
+            t = [f"📦 <b>{html.escape(p['title'])}</b>", f"🆔 <code>{p['id']}</code>"]
+            for way in p["ways"]:
+                t.append(f"\n<b>{SHOP[way]}</b>")
+                for pin in p["pins"][:15]:
+                    try:
+                        r = E.look(way, [p], pin)[p["id"]]
+                        t.append(f"{'🟢' if r and r['available'] else '🔴'} {html.escape(place_name(pin))}" + (" · no Quick store" if r is None else (f" · {inr(r['price'])}" if r["price"] else "") + (f" · {html.escape(r['delivery'])}" if r["available"] and r["delivery"] else "")))
+                    except ShopError as e:
+                        t.append(f"⚠️ {pin}: {html.escape(str(e))}")
+            return self.say(chat, "\n".join(t))
+        if cmd == "/where":
+            m = re.match(r"(quick|normal)\b\s*(.*)", rest, re.I)
+            ways, scope = (["jq"] if m and m.group(1).lower() == "quick" else ["jm"] if m else p["ways"]) if p["shop"] == "jm" else ["rd"], (m.group(2) if m else rest) or "all"
+            ids = [E.scan(p["id"], way, scope) for way in ways]
+            n = E.db.one("SELECT total FROM scans WHERE id=?", ids[0])["total"]
+            self.say(chat, f"🔎 Checking {n:,} pincodes on {', '.join(SHOP[x] for x in ways)}. The result comes here when it is done.")
+            for sid in ids:
+                while E.db.one("SELECT status FROM scans WHERE id=?", sid)["status"] == "running":
+                    time.sleep(2)
+                self.say(chat, E.scan_text(sid))
+
+
+# ============================================================ start
+def test(link, pin):
+    """python3 tracker.py test <link> [pin]"""
+    k = parse_link(link)
+    if not k or k["kind"] != "product":
+        return print("Give a product link from jiomart.com or reliancedigital.in")
+    E = Engine(":memory:")
+    shop = E.rd if k["shop"] == "rd" else E.jm
+    box = {}
+    if k["shop"] == "rd":
+        steps = [("product and price", lambda: box.setdefault("i", shop.info(k["slug"]))), (f"stock at {pin}", lambda: shop.stock(box["i"]["article"], pin))]
+    else:
+        steps = [("product", lambda: box.setdefault("i", shop.info(k["slug"]))), (f"place of {pin}", lambda: shop.place(pin)), ("Quick stores there", lambda: [(s["name"], s["eta"]) for s in shop.stores(shop.place(pin))]),
+                 ("JioMart", lambda: shop.prices([(k["slug"], box["i"]["size"])], pin, False)), ("JioMart Quick", lambda: shop.prices([(k["slug"], box["i"]["size"])], pin, True) or "no Quick store at this pincode")]
+    print("proxy:", "on" if E.clients[k["shop"]].proxy else "off")
+    for name, fn in steps:
+        try:
+            print(f"OK      {name}: {fn()}")
+        except Exception as e:
+            print(f"FAILED  {name}: {type(e).__name__} {e}")
+
+
+def main():
+    E = Engine()
+    log(f"Jio Radar started | products {len(E.products())} | places {len(LOCATIONS):,} | proxy RD {'on' if E.clients['rd'].proxy else 'off'}, JioMart {'on' if E.clients['jm'].proxy else 'off'}")
+    for w in ("rd", "jm"):
+        if not all(tg_target(w)[:2]):
+            log(f"[telegram] {SHOP[w]}: no bot token / chat id in .env, alerts stay on the dashboard")
+    for t, a in ((E.loop, ("rd",)), (E.loop, ("jm",)), (E.list_loop, ()), (E.send_loop, ())):
+        threading.Thread(target=t, args=a, daemon=True).start()
+    for token in {tg_target("rd")[0], tg_target("jm")[0], tg_target("jq")[0]} - {""}:
+        Bot(E, token).start()
+    import dashboard
+    dashboard.serve(E)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2 and sys.argv[1] == "test":
+        test(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "110025")
+    else:
+        main()
