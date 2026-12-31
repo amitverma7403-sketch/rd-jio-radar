@@ -115,8 +115,9 @@ const W={rd:'Reliance Digital',jm:'JioMart',jq:'JioMart Quick'},way=w=>`<span cl
 const TABS=[['products','Products'],['where','Where available'],['lists','Price drops'],['quick','Quick stores'],['alerts','Alerts'],['proxy','Proxy'],['settings','Settings'],['logs','Logs']];
 const S={tab:'products',ov:null,data:{},open:new Set(),scan:0,q:'',shop:'',pick:null,sig:'',hitq:'',cs:'rd',cq:'',lv:'drops',iq:'',kind:'own',px:'',pxs:'both'};
 let toastT;const toast=(m,bad)=>{const t=$('#toast');t.textContent=m;t.className='toast show'+(bad?' err':'');clearTimeout(toastT);toastT=setTimeout(()=>t.className='toast',bad?5000:2500)};
-async function get(p){const r=await fetch('/api/'+p);if(r.status===401){login();throw 0}const d=await r.json();if(!r.ok)throw Error(d.error||'Failed');return d}
-async function post(p,b){const r=await fetch(p[0]==='/'?p:'/api/'+p,{method:'POST',headers:{'X-Radar':'1','Content-Type':'application/json'},body:JSON.stringify(b||{})});const d=await r.json().catch(()=>({}));if(r.status===401&&p!=='/login'){login();throw 0}if(!r.ok)throw Error(d.error||'Failed');return d}
+const BASE=location.pathname.startsWith('/jio')?'/jio':'';      // inside the main radar the page lives under /jio
+async function get(p){const r=await fetch(BASE+'/api/'+p);if(r.status===401){login();throw 0}const d=await r.json();if(!r.ok)throw Error(d.error||'Failed');return d}
+async function post(p,b){const r=await fetch(BASE+(p[0]==='/'?p:'/api/'+p),{method:'POST',headers:{'X-Radar':'1','Content-Type':'application/json'},body:JSON.stringify(b||{})});const d=await r.json().catch(()=>({}));if(r.status===401&&p!=='/login'){login();throw 0}if(!r.ok)throw Error(d.error||'Failed');return d}
 const oops=e=>{if(e)toast(e.message||'The tracker did not answer',1)};
 async function act(btn,p,b,msg){if(btn)btn.disabled=true;try{const d=await post(p,b);if(msg)toast(typeof msg==='function'?msg(d):msg);await load();return d}catch(e){oops(e)}finally{if(btn)btn.disabled=false}}
 
