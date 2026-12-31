@@ -41,6 +41,7 @@ def products(E, kind="own", q="", shop="", pick=""):
         ps = E.products(cond)
     if pick and pick not in {p["id"] for p in ps}:
         ps += E.products("id=?", pick)
+    offers = {o["pid"]: o for o in E.db.all(f"SELECT * FROM offers WHERE pid IN ({','.join('?' * len(ps))})", *[p["id"] for p in ps])}
     out, st, best = [], {}, {(b["pid"], b["way"]): b for b in E.db.all("SELECT * FROM best")}
     for s in E.db.all(f"SELECT * FROM state WHERE pid IN ({','.join('?' * len(ps))}) ORDER BY available DESC, price", *[p["id"] for p in ps]):
         st.setdefault((s["pid"], s["way"]), []).append(s)
@@ -53,7 +54,7 @@ def products(E, kind="own", q="", shop="", pick=""):
             prices = [r["price"] for r in (live or rows) if r["price"]]
             ways.append({"way": w, "live": len(live), "of": len(rows), "price": min(prices, default=None), "mrp": next((r["mrp"] for r in rows if r["mrp"]), None), "low": b.get("low"), "low_at": b.get("low_at"),
                          "rows": [{"pin": r["pin"], "name": T.place_name(r["pin"]), "ok": r["available"], "price": r["price"], "qty": r["qty"] if w != "rd" else None, "when": r["delivery"], "store": r["store"], "since": r["since"], "at": r["checked"]} for r in rows[:200]]})
-        out.append({k: p[k] for k in ("id", "shop", "title", "image", "url", "aff", "pins", "target", "active", "checked", "error")} | {"ways": ways})
+        out.append({k: p[k] for k in ("id", "shop", "title", "image", "url", "aff", "pins", "target", "active", "checked", "error")} | {"ways": ways, "offers": [o for o in json.loads((offers.get(p["id"]) or {}).get("data") or "[]") if not o.get("gone")], "offers_at": (offers.get(p["id"]) or {}).get("at"), "offers_error": (offers.get(p["id"]) or {}).get("error")})
     return out
 
 
@@ -160,6 +161,23 @@ def action(E, a, b):
     if a == "list_now":
         E.db.run("UPDATE lists SET active=1, error=NULL, tried=NULL, checked=CASE WHEN checked IS NULL THEN NULL ELSE 1 END WHERE id=?", int(b["id"]))
         E.wake_lists.set()
+        return {}
+    if a == "lists_all":                                    # deselect all / select all / delete all
+        if b.get("do") == "delete":
+            E.db.run("DELETE FROM list_items")
+            E.db.run("DELETE FROM lists")
+        else:
+            E.db.run("UPDATE lists SET active=?", int(b.get("do") == "on"))
+            E.wake_lists.set()
+        return {}
+    if a == "uncrawl":
+        r = E.db.one("SELECT id FROM lists WHERE url=?", b.get("url"))
+        return action(E, "list_delete", {"id": r["id"]}) if r else {}
+    if a == "offers":
+        p = E.product(b["id"])
+        if not p:
+            raise ValueError("Product not found.")
+        E.check_offers(p)
         return {}
     if a == "list_edit":
         E.db.run("UPDATE lists SET active=? WHERE id=?", int(bool(b["active"])), int(b["id"]))

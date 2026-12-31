@@ -92,6 +92,8 @@ def parse_link(text):
     if len(parts) >= 2 and parts[0] == "collection":
         slug = re.sub(r"[^A-Za-z0-9_\-]", "", parts[1])
         return {"shop": shop, "kind": "list", "slug": slug, "url": f"{base}/collection/{slug}"}
+    if parts[:1] == ["search"] and parse_qs(u.query).get("q"):
+        return {"shop": shop, "kind": "list", "slug": "", "url": f"{base}/products?{urlencode({'q': parse_qs(u.query)['q'][0]})}"}
     if parts[:1] == ["products"] and u.query:
         return {"shop": shop, "kind": "list", "slug": "", "url": f"{base}/products?{u.query}"}
     return None
@@ -250,6 +252,37 @@ def row(ok=False, **k):
     return dict({"available": bool(ok), "price": None, "mrp": None, "qty": None, "delivery": None, "store": None, "store_name": None}, **k)
 
 
+def offer(kind, code, text, price):
+    """One offer in one shape. amount = what it takes off this product's price, worked out from the text ("10% up to Rs 10000", "Flat Rs 3000"); None when the text has no clear number."""
+    t = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(text))).strip()
+    n = lambda s: float(s.replace(",", ""))  # noqa: E731
+    money = r"(?:rs\.?|₹|inr)\s*([\d,]*\d)"
+    pct, cap = re.search(r"(\d+(?:\.\d+)?)\s*%", t), re.search(r"(?:up ?to|max(?:imum)?(?: discount)?(?: up ?to)?)\s*(?:rs\.?|₹|inr)?\s*([\d,]*\d)", t, re.I)
+    flat, least = re.search(r"(?:flat|get|extra|instant discount of)\s*" + money, t, re.I), re.search(r"(?:min(?:imum)?[^\d₹%]{0,28}|orders? (?:above|of) )(?:rs\.?|₹)?\s*([\d,]*\d)", t, re.I)
+    amount = None
+    if pct and price:
+        amount = price * float(pct.group(1)) / 100
+        amount = min(amount, n(cap.group(1))) if cap else amount
+    elif flat:
+        amount = n(flat.group(1))
+    if amount and least and price and price < n(least.group(1)):
+        amount = None                                         # the price is below the minimum order
+    return {"kind": kind, "code": str(code or ""), "text": t[:200], "amount": int(amount) if amount else None}
+
+
+def emi_offers(cards):
+    """{bank card: [plans]} -> one No Cost EMI offer per card: its longest one. blocked = the amount blocked on the card."""
+    out = []
+    for card, plans in cards.items():
+        p = max((x for x in plans if x.get("emi_type") == "NO_COST_EMI" and (x.get("tenure") or 0) > 0), key=lambda x: x["tenure"], default=None)
+        if p:
+            off, back = p.get("offer_amount") or 0, p.get("interest_discount") or 0
+            name = re.sub(r"\bCard Card\b", "Card", card.title().replace("Hdfc", "HDFC").replace("Sbi", "SBI").replace("Icici", "ICICI").replace("Idfc", "IDFC").replace("Rbl", "RBL").replace("Hsbc", "HSBC").replace(" Bank Credit Card", " Credit Card").replace(" Bank Debit Card", " Debit Card"))
+            out.append({"kind": "emi", "code": "EMI " + card, "text": f"{name}: No Cost EMI {p['tenure']} months" + (f" + ₹{int(off):,} off" if off else ""), "amount": int(off) or None, "months": p["tenure"],
+                        "blocked": int((p.get("transaction_amount") or 0) - off - back)})
+    return sorted(out, key=lambda o: o["blocked"])
+
+
 class Reliance:
     def __init__(self, client):
         self.c = client
@@ -316,6 +349,27 @@ class Reliance:
                 q["f"] = ":::".join(f"{k}:{v}" for k, v in qs.items())
         return listing_rows(self.c.call("GET", f"{RD}{path}?{urlencode(q)}", headers=self._auth()), RD, n + 1)
 
+    def offers(self, slug, code, price, cat=None, brand=None):
+        """Bank offers, coupons and No Cost EMI of one product: one call."""
+        d = ((self.c.call("GET", f"{RD}/ext/raven-api/promotions?" + urlencode({"article-id": code, "slug": slug})) or {}).get("data")) or {}
+        out, seen = [], set()
+        for o in (d.get("bank_offers") or []) + (d.get("top_bank_offers") or []):
+            t = o.get("offer_desc")
+            if t and o.get("offer_code") and t not in seen:
+                seen.add(t)
+                x = offer("bank", o["offer_code"], t, price)
+                if price and price < (o.get("min_car_amount") or 0):
+                    x["amount"] = None
+                out.append(x)
+        for o in d.get("product_offers") or []:
+            t = o.get("offer_desc") or o.get("offer_text") or o.get("title") if isinstance(o, dict) else None
+            if t:
+                out.append(offer("checkout", o.get("offer_code") or t, t, price))
+        best = num((d.get("article_coupon_promo") or {}).get("best_price_with_coupon_promo"))
+        if best and price and best < price:
+            out.append({"kind": "coupon", "code": "best price", "text": f"₹{int(best):,} with coupon at checkout", "amount": int(price - best)})
+        return out + emi_offers(d.get("emi_data") or {})
+
     def categories(self):
         """Every category of the site: [{group, name, count, url}]. The site sends the full list along with any category page."""
         d = self.c.call("GET", f"{RD}/ext/raven-api/catalog/v1.0/products?{urlencode({'filters': 'true', 'page_id': '*', 'page_no': 1, 'page_size': 12, 'page_type': 'number', 'f': 'category:smart-phones'})}", headers=self._auth())
@@ -329,6 +383,7 @@ class JioMart:
     def __init__(self, client, places=None, save_place=None):
         self.c, self.places, self.save_place = client, places if places is not None else {}, save_place or (lambda p: None)
         self.quick, self.lock, self.gates = {}, threading.Lock(), {}
+        self.bank = (0, {})
 
     def _head(self, place=None, polygons=None):
         h = {"Authorization": "Bearer " + (os.getenv("JIOMART_BEARER") or JM_BEARER)}
@@ -431,74 +486,67 @@ class JioMart:
                                  delivery=(way.get("delivery_promise") or x.get("delivery_promise") or {}).get("message"), store=str(st.get("uid") or "") or None, store_name=st.get("name"), by_quick=way.get("journey") == "quickcommerce")
         return out
 
+    # Lists and categories answer only with a delivery place ("invalid pincode" without one). One fixed place is used, so a list is always the same list.
+    HOME = {"pin": "110025", "city": "DELHI", "state": "DELHI", "lat": 28.56258, "lon": 77.28643}
+    COURIER = ["journey:standard", "store_ids:"]
+
+    def _vertex(self, path, q):
+        return self.c.call("GET", f"{JM}/ext/vertex/application/api/v1.0{path}?{urlencode(q)}", headers=self._head(self.HOME, []), sdk="1.10.3-89")
+
     def listing(self, url, page):
-        u = urlsplit(url)
+        """12 products a page (JioMart never sends more). page_no AND page_id are needed: with page_id alone every page is page 1."""
+        u, n = urlsplit(url), int(page or 1)
+        q = {"page_id": n, "page_no": n, "page_size": 12, "page_type": "number"}
         if u.path.startswith("/collection/"):
-            n = int(page or 1)
-            path, q, nxt = f"/collections/{u.path.split('/')[2]}/items", {"filters": "false", "page_id": n, "page_no": n, "page_size": 12, "page_type": "number"}, n + 1
-        else:
-            qs = {k: v[0] for k, v in parse_qs(u.query).items() if k != "journey" and not k.startswith(("page_", "utm_"))}
-            path, q, nxt = "/products", {"page_id": page or "*", "page_size": 50, "sort_on": qs.pop("sort_on", "popular")}, None
-            if qs.get("q"):
-                q["q"] = qs.pop("q")
-            return self._forms([f"{k}:{v}" for k, v in qs.items()], lambda f, h: self._list(path, dict(q, f=f), h, nxt), lambda r: r[0] or page)
-        return self._list(path, q, self._head(), nxt)
-
-    def _list(self, path, q, head, nxt):
-        return listing_rows(self.c.call("GET", f"{JM}/ext/vertex/application/api/v1.0{path}?{urlencode({k: v for k, v in q.items() if v != ''})}", headers=head, sdk="1.10.3-89"), JM, nxt)
-
-    form = None                                               # which of the three forms below JioMart answers; found once, then kept
-
-    def _forms(self, filters, ask, good):
-        """JioMart wants to be told the kind of delivery with a category. Tries: courier, nothing, the Quick stores of one Delhi area."""
-        err, last = None, None
-        for form in ([self.form] if self.form else ["courier", "plain", "quick"]):
-            f, head = list(filters), self._head()
-            if form == "courier":
-                f += ["journey:standard", "store_ids:"]
-            elif form == "quick":
-                place = self.place("110025")
-                st = self.stores(place) if place else []
-                f += ["journey:quickcommerce", "store_ids:" + "||".join(f"{s['id']}#{(s['dept'] or '').upper()}" for s in st)]
-                head = self._head(place, [s["polygon"] for s in st])
-            try:
-                last = ask(":::".join(f), head)
-            except ShopError as e:
-                err = e
-                continue
-            if good(last):
-                self.form = form
-                return last
-        if last is None:
-            raise err or ShopError("no answer")
-        return last
+            return listing_rows(self._vertex(f"/collections/{u.path.split('/')[2]}/items", dict(q, filters="false")), JM, n + 1)
+        qs = {k: v[0] for k, v in parse_qs(u.query).items() if k != "journey" and not k.startswith(("page_", "utm_", "internal_"))}
+        q["sort_on"] = qs.pop("sort_on", "popular")
+        if qs.get("q"):
+            q["q"] = qs.pop("q")
+        q["f"] = ":::".join([f"{k}:{v}" for k, v in qs.items()] + self.COURIER)
+        return listing_rows(self._vertex("/products", q), JM, n + 1)
 
     def categories(self):
-        """[{group, name, count, url}], from the site's own filter list (department > category)."""
-        def ask(f, head):
-            d = self.c.call("GET", f"{JM}/ext/vertex/application/api/v1.0/filters?{urlencode({'f': re.sub(r'#[A-Z]*', '', f)} if f else {})}", headers=head, sdk="1.10.3-89")
-            return {x["key"]["name"]: x["values"] for x in (d or {}).get("filters") or [] if x.get("key")}
-        keep, self.form = self.form, None                     # the filter call and the product call may accept different forms
-        try:
-            d = self._forms([], ask, lambda r: r.get("l1_category"))
-        finally:
-            self.form = keep
-        dep = {v.get("uid"): v for v in d.get("department") or []}
-        l1 = {v.get("uid"): v for v in d.get("l1_category") or []}
+        """[{group, name, count, url}] from the site's own filter list, down to the smallest categories (Smartphones is one of those)."""
+        d = self._vertex("/filters", {"f": ":::".join(self.COURIER)})
+        d = {x["key"]["name"]: x["values"] for x in (d or {}).get("filters") or [] if x.get("key")}
+        up = {k: {v.get("uid"): v.get("display") for v in d.get(k) or []} for k in ("department", "l1_category", "l2_category")}
         out = []
-        for level, rows in (("l1_category", d.get("l1_category") or []), ("l2_category", d.get("l2_category") or [])):
-            for v in rows:
+        for level, parent, key in (("l3_category", "l2_category", "l2"), ("l2_category", "l1_category", "l1"), ("l1_category", "department", "department")):
+            for v in d.get(level) or []:
                 h = (v.get("hierarchy") or [{}])[0]
-                up, one = dep.get(h.get("department")), l1.get(h.get("l1"))
-                q = {}
-                if up:
-                    q["department"] = up["value"]
-                if level == "l2_category" and one:
-                    q["l1_category"] = one["value"]
-                q[level] = v["value"]
-                out.append({"group": (one or {}).get("display") or "Other" if level == "l2_category" else "Whole departments", "name": v.get("display") or v["value"], "count": v.get("count"), "url": f"{JM}/products?{urlencode(q)}"})
-        if not out:
-            raise ShopError("the category list was empty")
+                group = up[parent].get(h.get(key)) or "Other"
+                out.append({"group": group if level != "l1_category" else f"{group} (whole department)", "name": v.get("display") or v["value"], "count": v.get("count"), "url": f"{JM}/products?{urlencode({level: v['value']})}"})
+        if not any("smartphones-l3" in c["url"] for c in out):
+            out.insert(0, {"group": "Mobiles", "name": "Smartphones", "count": None, "url": f"{JM}/products?l3_category=smartphones-l3"})
+        return out
+
+    def offers(self, slug, code, price, cat, brand):
+        """Bank offers, No Cost EMI, coupons and checkout discounts of one product."""
+        now = time.time()
+        with self.gates.setdefault("offers", threading.Lock()):       # one big list for the whole site, read every 10 minutes
+            if now - self.bank[0] > 600:
+                d = self.c.call("GET", f"{JM}/ext/emi/get-offers") or {}
+                by = {}
+                for o in d.get("offerList") or []:
+                    for a in o.get("articleId") or []:
+                        by.setdefault(str(a), []).append((o.get("offerCode"), o.get("offerDescription")))
+                self.bank = (now, by)
+        out = [offer("bank", c, t, price) for c, t in self.bank[1].get(str(code), []) if t]
+        uid = re.search(r"-(\d+)$", slug)
+        d = self._api("GET", f"/promotion/v1.0/available-promotions?page_size=50&slug={slug}", place=self.HOME, polygons=[]) or {}
+        for p in d.get("available_promotions") or []:
+            mine = any(uid and int(uid.group(1)) in (r.get("item_id") or []) for r in (p.get("buy_rules") or {}).values() if isinstance(r, dict))
+            if mine and p.get("offer_text") and not re.match(r"shop (for|worth)", p["offer_text"], re.I):      # "Shop for 199 & get a kettle" is not an offer on this product
+                o = offer("checkout", p.get("id"), p["offer_text"], price)
+                amt = next((num((r.get("offer") or {}).get("discount_amount")) for r in p.get("discount_rules") or []), None)
+                out.append(dict(o, amount=amt or o["amount"]))
+        d = self._api("GET", f"/cart/v1.0/coupon?slug={slug}", place=self.HOME, polygons=[]) or {}
+        out += [offer("coupon", c["coupon_code"], c.get("title") or c["coupon_code"], price) for c in d.get("available_coupon_list") or [] if c.get("coupon_code")]
+        if cat and brand and price:
+            d = self.c.call("GET", f"{JM}/ext/emi/get-plans?" + urlencode({"sku": code, "price": price, "cat_id": cat, "brand_id": brand, "vertical": "ELECTRONICS", "ph": 0, "is_3p": 0})) or {}
+            plans = d.get("plans") if isinstance(d.get("plans"), dict) else {}
+            out += emi_offers(plans.get("NO_COST_EMI") or {})
         return out
 
 
@@ -513,6 +561,7 @@ def listing_rows(d, base, nxt):
         price = low(pr.get("effective"))
         if x.get("slug") and price:
             out.append({"slug": x["slug"], "title": x.get("name") or x["slug"], "price": price, "mrp": low(pr.get("marked")) or None, "ok": x.get("sellable") is not False and (x.get("_custom_json") or {}).get("transactable") is not False, "code": str(x.get("item_code") or ""),
+                        "cat": ((x.get("categories") or [{}])[0] or {}).get("uid"), "brand": (x.get("brand") or {}).get("uid"),
                         "url": f"{base}/product/{x['slug']}", "image": next((m.get("url") for m in x.get("medias") or [] if m.get("url")), None)})
     pg = d.get("page") or {}
     return out, ((nxt or pg.get("next_id")) if pg.get("has_next") and d["items"] else None), num(pg.get("item_total")) or 0
