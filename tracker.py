@@ -721,7 +721,7 @@ class Engine:
             if old:
                 return old["rows"]                            # yesterday's list is better than none
             raise
-        phone = lambda c: 0 if re.search(r"smart ?phone|^mobiles", c["name"], re.I) else 1  # noqa: E731
+        phone = lambda c: 0 if re.match(r"smart ?phones?$", c["name"], re.I) else 1 if re.match(r"mobiles", c["name"], re.I) else 2  # noqa: E731
         rows.sort(key=lambda c: (phone(c), c["group"] == "Whole departments", -(c["count"] or 0)))
         self.db.run("INSERT OR REPLACE INTO settings VALUES(?,?)", "cats2_" + shop, json.dumps({"at": time.time(), "rows": rows}))
         return rows
@@ -1096,7 +1096,9 @@ def crawltest():
                 if not page:
                     break
             r = next((x for x in rows if x["code"] and is_5g(x["title"])), None)
-            if r:
+            if not r:
+                print(f"SKIPPED offers of {SHOP[shop]}: no 5G phone on this page")
+            else:
                 got = api.offers(r["slug"], r["code"], r["price"], r["cat"], r["brand"])
                 print(f"OK      offers of {r['title']}: {len(got)}")
                 for o in got[:6]:
