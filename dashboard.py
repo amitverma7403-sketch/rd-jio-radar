@@ -160,8 +160,8 @@ def action(E, a, b):
     if a == "export":
         got = E.export()
         if not got:
-            raise ValueError("Nothing is crawled yet.")
-        return {"n": sum(n for _, n in got), "folder": os.path.dirname(got[0][0])}
+            raise ValueError(" ".join(E.export_note) or "Nothing is crawled yet.")
+        return {"n": sum(n for _, n in got), "folder": os.path.dirname(got[0][0]), "note": " ".join(E.export_note)}
     if a == "list_track":
         return {"n": E.track_list(int(b["id"]), b.get("on")), "max": E.CATEGORY_MAX}
     if a == "crawl_on":

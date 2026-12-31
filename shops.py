@@ -557,7 +557,7 @@ def groups(x):
     if a.get("l1-category"):
         return {"c1": one(a["l1-category"]), "c2": one(a.get("l3-category")) or one(a.get("l2-category")) or last}
     top = one(a.get("default_category_l2"))
-    return {"c1": top.replace("-", " ").title() if top else last, "c2": last}
+    return {"c1": re.sub(r"\b(Tv|Ac|Led|Diy|Pc)s?\b", lambda m: m.group(0).upper().replace("S", "s") if m.group(0)[-1] == "s" else m.group(0).upper(), top.replace("-", " ").title()) if top else last, "c2": last}
 
 
 def listing_rows(d, base, nxt):

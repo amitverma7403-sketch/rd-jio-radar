@@ -377,24 +377,36 @@ class Engine:
 
     def export(self, folder=None):
         """Every crawled product as PriceGrid catalog files: exports/<shop>-catalog.csv.gz. -> [(file, products)]"""
-        folder, out = folder or os.path.join(HERE, "exports"), []
+        folder, out, self.export_note = folder or os.path.join(HERE, "exports"), [], []
         os.makedirs(folder, exist_ok=True)
         c = sqlite3.connect(self.db_path)                     # its own connection: the tracker keeps running meanwhile
         try:
             for shop, name in (("rd", "reliancedigital"), ("jm", "jiomart")):
-                path, n = os.path.join(folder, f"{name}-catalog.csv.gz"), 0
+                path, n, bare = os.path.join(folder, f"{name}-catalog.csv.gz"), 0, 0
+                known = {}                                    # brands the shop itself named: they also fit products that were read before brands were saved
+                for (b,) in c.execute("SELECT DISTINCT i.bname FROM list_items i JOIN lists l ON l.id=i.list WHERE l.shop=? AND i.bname IS NOT NULL", (shop,)):
+                    known.setdefault(b.lower(), b)
                 with gzip.open(path + ".part", "wt", encoding="utf-8", newline="") as fh:
                     w = csv.writer(fh)
                     w.writerow(["Product ID", "Platform", "Name", "Brand", "MRP", "Category", "Subcategory", "Updated at", "Image URL", "Deeplink"])
                     for slug, title, brand, mrp, price, c1, c2, seen, img, url in c.execute("SELECT i.slug, i.title, MAX(i.bname), i.mrp, i.price, MAX(COALESCE(i.c1, l.name)), MAX(COALESCE(i.c2, '')), MAX(i.seen), i.image, i.url "
                                                                                            "FROM list_items i JOIN lists l ON l.id=i.list WHERE l.shop=? GROUP BY i.slug", (shop,)):
+                        if not brand and known:
+                            words = title.lower().split()
+                            brand = next((known[k] for k in (" ".join(words[:i]) for i in range(min(4, len(words)), 0, -1)) if k in known), None)
+                        bare += not brand
                         w.writerow([slug, name, title, brand or "", int(mrp or price or 0) or "", c1, c2, datetime.datetime.fromtimestamp(seen, IST).strftime("%Y-%m-%d"), img or "", url])
                         n += 1
                 if n:
                     os.replace(path + ".part", path)
                     out.append((path, n))
+                    if bare > n / 10:
+                        self.export_note.append(f"{SHOP[shop]}: {bare:,} of {n:,} products have no brand yet. Let the tracker finish one more round, then export again.")
                 else:
                     os.remove(path + ".part")
+                    ls = self.db.all("SELECT * FROM lists WHERE shop=?", shop)
+                    self.export_note.append(f"{SHOP[shop]}: no file, nothing is crawled. " + ("No category was added: Price drops, " + SHOP[shop] + ", Crawl everything." if not ls else
+                                            f"{len(ls)} categories, {sum(1 for x in ls if x['active'])} switched on, crawler {'running' if self.crawling else 'STOPPED'}, {sum(1 for x in ls if x['error'])} with an error" + next((f" ({x['error']})" for x in ls if x["error"]), "")))
         finally:
             c.close()
         return out
@@ -1190,6 +1202,9 @@ def crawltest():
 
 def main(phones=None):
     E = Engine()
+    if not E.db.one("SELECT 1 FROM settings WHERE k='details_v1'"):      # once: everything crawled before brands and categories were saved is read again now
+        E.db.run("UPDATE lists SET checked=1 WHERE checked>1")
+        E.db.run("INSERT INTO settings VALUES('details_v1','1')")
     if phones:
         pins, bad = read_pins(phones.replace(" ", ","))
         if bad or not 1 <= len(pins) <= 10:
@@ -1218,8 +1233,11 @@ if __name__ == "__main__":
     elif len(sys.argv) > 2 and sys.argv[1] == "phones":
         main(" ".join(sys.argv[2:]))
     elif sys.argv[1:] == ["export"]:
-        for _path, _n in Engine().export() or [("nothing is crawled yet", 0)]:
+        _E = Engine()
+        for _path, _n in _E.export():
             print(f"{_n:,} products  {_path}")
+        for _note in _E.export_note:
+            print("NOTE ", _note)
     elif sys.argv[1:] == ["crawltest"]:
         crawltest()
     else:

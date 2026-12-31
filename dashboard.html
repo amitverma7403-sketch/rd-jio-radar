@@ -233,7 +233,7 @@ document.addEventListener('click',e=>{const t=e.target.closest('[data-tab],[data
  if(a==='cshop'){S.cs=id;S.cq='';S.data.cats=null;draw(true);return load(true)}
  if(a==='cfresh'){t.disabled=true;return get('cats?fresh=1&shop='+S.cs).then(x=>{S.data.cats={...x,shop:S.cs};draw(true)}).catch(oops)}
  if(a==='crawl')return act(t,'crawl',{shop:S.cs,urls:[t.dataset.u]},'Crawl started').then(()=>load(true));
- if(a==='export')return act(t,a,{},d=>`${num(d.n)} products saved in ${d.folder}`);
+ if(a==='export')return act(t,a,{},d=>`${num(d.n)} products saved in ${d.folder}. ${d.note}`);
  if(a==='uncrawl')return act(t,a,{url:t.dataset.u},'Removed').then(()=>load(true));
  if(a==='lists_all'){if(id!=='delete'||confirm('Delete all categories and their saved prices?'))act(t,a,{do:id},{off:'All switched off',on:'All switched on',delete:'All deleted'}[id]).then(()=>load(true));return}
  if(a==='offers')return offerBox(p);
