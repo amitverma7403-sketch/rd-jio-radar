@@ -550,6 +550,16 @@ class JioMart:
         return out
 
 
+def groups(x):
+    """Category and sub-category of a listed product, in words."""
+    a, one = x.get("attributes") or {}, lambda v: v[0] if isinstance(v, list) and v else v if isinstance(v, str) else None  # noqa: E731
+    last = ((x.get("categories") or [{}])[0] or {}).get("name")
+    if a.get("l1-category"):
+        return {"c1": one(a["l1-category"]), "c2": one(a.get("l3-category")) or one(a.get("l2-category")) or last}
+    top = one(a.get("default_category_l2"))
+    return {"c1": top.replace("-", " ").title() if top else last, "c2": last}
+
+
 def listing_rows(d, base, nxt):
     if d is None:
         return [], None, 0
@@ -562,6 +572,6 @@ def listing_rows(d, base, nxt):
         if x.get("slug") and price:
             out.append({"slug": x["slug"], "title": x.get("name") or x["slug"], "price": price, "mrp": low(pr.get("marked")) or None, "ok": x.get("sellable") is not False and (x.get("_custom_json") or {}).get("transactable") is not False, "code": str(x.get("item_code") or ""),
                         "cat": ((x.get("categories") or [{}])[0] or {}).get("uid"), "brand": (x.get("brand") or {}).get("uid"),
-                        "url": f"{base}/product/{x['slug']}", "image": next((m.get("url") for m in x.get("medias") or [] if m.get("url")), None)})
+                        "bname": (x.get("brand") or {}).get("name"), **groups(x), "url": f"{base}/product/{x['slug']}", "image": next((m.get("url") for m in x.get("medias") or [] if m.get("url")), None)})
     pg = d.get("page") or {}
     return out, ((nxt or pg.get("next_id")) if pg.get("has_next") and d["items"] else None), num(pg.get("item_total")) or 0

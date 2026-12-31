@@ -3,10 +3,13 @@ tracker.py - the engine: checks stock and price, finds where a product is availa
 Run:  python3 tracker.py                      (tracker + bot + dashboard)
       python3 tracker.py test <link> [pin]    (one check, shows every step; sends nothing)
       python3 tracker.py phones 110001,400001 (every 5G smartphone of both shops at up to 10 pincodes, full speed)
+      python3 tracker.py export               (every crawled product as catalog files for PriceGrid)
       python3 tracker.py crawltest            (tries the crawler on both shops; sends nothing)
 """
 import collections
+import csv
 import datetime
+import gzip
 import hashlib
 import html
 import json
@@ -144,7 +147,7 @@ class DB:
         for col in ("done INT DEFAULT 0", "total INT DEFAULT 0", "tried REAL", "track INT DEFAULT 0"):
             if col.split()[0] not in have:
                 self.run("ALTER TABLE lists ADD COLUMN " + col)
-        for table, col in (("products", "auto INT DEFAULT 0"), ("list_items", "code TEXT"), ("list_items", "ok INT DEFAULT 1"), ("list_items", "cat TEXT"), ("list_items", "brand TEXT")):
+        for table, col in (("products", "auto INT DEFAULT 0"), ("list_items", "code TEXT"), ("list_items", "ok INT DEFAULT 1"), ("list_items", "cat TEXT"), ("list_items", "brand TEXT"), ("list_items", "bname TEXT"), ("list_items", "c1 TEXT"), ("list_items", "c2 TEXT")):
             if col.split()[0] not in {r["name"] for r in self.all(f"PRAGMA table_info({table})")}:
                 self.run(f"ALTER TABLE {table} ADD COLUMN {col}")
         self.run("CREATE TABLE IF NOT EXISTS offers(pid TEXT PRIMARY KEY, at REAL, data TEXT, error TEXT)")
@@ -168,7 +171,8 @@ class DB:
 # ============================================================ engine
 class Engine:
     def __init__(self, db_path=None):
-        self.db = DB(db_path or os.path.join(HERE, "radar.db"))
+        self.db_path = db_path or os.path.join(HERE, "radar.db")
+        self.db = DB(self.db_path)
         self.paused = (self.db.one("SELECT v FROM settings WHERE k='paused'") or {}).get("v") == "1"
         rd = shops.Client("rd", proxy=env("RELIANCE_PROXY") or env("PROXY"), log=log)
         jm = shops.Client("jm", proxy=env("JIOMART_PROXY") or env("PROXY"), log=log)
@@ -370,6 +374,30 @@ class Engine:
 
     def category_pins(self):
         return self.phones or read_pins(env("DEFAULT_PINCODES", "125001"))[0]
+
+    def export(self, folder=None):
+        """Every crawled product as PriceGrid catalog files: exports/<shop>-catalog.csv.gz. -> [(file, products)]"""
+        folder, out = folder or os.path.join(HERE, "exports"), []
+        os.makedirs(folder, exist_ok=True)
+        c = sqlite3.connect(self.db_path)                     # its own connection: the tracker keeps running meanwhile
+        try:
+            for shop, name in (("rd", "reliancedigital"), ("jm", "jiomart")):
+                path, n = os.path.join(folder, f"{name}-catalog.csv.gz"), 0
+                with gzip.open(path + ".part", "wt", encoding="utf-8", newline="") as fh:
+                    w = csv.writer(fh)
+                    w.writerow(["Product ID", "Platform", "Name", "Brand", "MRP", "Category", "Subcategory", "Updated at", "Image URL", "Deeplink"])
+                    for slug, title, brand, mrp, price, c1, c2, seen, img, url in c.execute("SELECT i.slug, i.title, MAX(i.bname), i.mrp, i.price, MAX(COALESCE(i.c1, l.name)), MAX(COALESCE(i.c2, '')), MAX(i.seen), i.image, i.url "
+                                                                                           "FROM list_items i JOIN lists l ON l.id=i.list WHERE l.shop=? GROUP BY i.slug", (shop,)):
+                        w.writerow([slug, name, title, brand or "", int(mrp or price or 0) or "", c1, c2, datetime.datetime.fromtimestamp(seen, IST).strftime("%Y-%m-%d"), img or "", url])
+                        n += 1
+                if n:
+                    os.replace(path + ".part", path)
+                    out.append((path, n))
+                else:
+                    os.remove(path + ".part")
+        finally:
+            c.close()
+        return out
 
     def track_list(self, lid, on):
         """Track products of one category on the Products page (stock and price at your pincodes), or stop that. -> how many are there now"""
@@ -826,9 +854,9 @@ class Engine:
                     if r["ok"]:
                         drops.append((r, base, low))
                     base = r["price"]
-                save.append((L["id"], r["slug"], clean_title(r["title"]), r["url"], r["image"], r["price"], r["mrp"], base, min(low, r["price"]), prev, changed, now, r.get("code"), int(r["ok"]), r.get("cat"), r.get("brand")))
+                save.append((L["id"], r["slug"], clean_title(r["title"]), r["url"], r["image"], r["price"], r["mrp"], base, min(low, r["price"]), prev, changed, now, r.get("code"), int(r["ok"]), r.get("cat"), r.get("brand"), r.get("bname"), r.get("c1"), r.get("c2")))
             with self.db.lock, self.db.c:
-                self.db.c.executemany("INSERT OR REPLACE INTO list_items(list,slug,title,url,image,price,mrp,base,low,prev,changed,seen,code,ok,cat,brand) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", save)
+                self.db.c.executemany("INSERT OR REPLACE INTO list_items(list,slug,title,url,image,price,mrp,base,low,prev,changed,seen,code,ok,cat,brand,bname,c1,c2) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", save)
                 self.db.c.execute("UPDATE lists SET done=?, total=? WHERE id=?", (len(seen), max(total, len(seen)), L["id"]))
             if not page or not new:                           # a page with nothing new = the end (or the shop repeats itself)
                 ended = True
@@ -1189,6 +1217,9 @@ if __name__ == "__main__":
         test(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "110025")
     elif len(sys.argv) > 2 and sys.argv[1] == "phones":
         main(" ".join(sys.argv[2:]))
+    elif sys.argv[1:] == ["export"]:
+        for _path, _n in Engine().export() or [("nothing is crawled yet", 0)]:
+            print(f"{_n:,} products  {_path}")
     elif sys.argv[1:] == ["crawltest"]:
         crawltest()
     else:
