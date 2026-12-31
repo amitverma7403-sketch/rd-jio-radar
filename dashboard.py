@@ -24,17 +24,17 @@ def overview(E):
     st = {k: dict(c.stats, rest=max(0, int(c.rest_until - time.time())), proxy=bool(c.proxy), speed=round(c.rps * c.factor, 1), limit=c.rps) for k, c in E.clients.items()}
     return {"phones": E.phones, "paused": E.paused, "round": E.round, "shops": st, "up": int(time.time() - E.started), "names": T.SHOP,
             "telegram": {w: all(T.tg_target(w)[:2]) for w in T.SHOP},
-            "n": {"products": db.one("SELECT COUNT(*) n FROM products WHERE auto=0")["n"], "phones": db.one("SELECT COUNT(*) n FROM products WHERE auto=1")["n"], "active": db.one("SELECT COUNT(*) n FROM products WHERE active=1")["n"],
+            "n": {"products": db.one("SELECT COUNT(*) n FROM products WHERE auto=0")["n"], "phones": db.one("SELECT COUNT(*) n FROM products WHERE auto=1")["n"], "cats": db.one("SELECT COUNT(*) n FROM products WHERE auto=2")["n"], "active": db.one("SELECT COUNT(*) n FROM products WHERE active=1")["n"],
                   "stock": db.one("SELECT COUNT(DISTINCT pid) n FROM state WHERE available=1")["n"], "alerts": db.one("SELECT COUNT(*) n FROM alerts WHERE at>?", time.time() - 86400)["n"],
                   "drops": db.one("SELECT COUNT(*) n FROM alerts WHERE kind='drop' AND at>?", time.time() - 86400)["n"], "quick": db.one("SELECT COUNT(DISTINCT id) n FROM quick")["n"],
-                  "lists": db.one("SELECT COUNT(*) n FROM lists")["n"], "crawled": db.one("SELECT COUNT(DISTINCT slug) n FROM list_items")["n"]}}
+                  "lists": db.one("SELECT COUNT(*) n FROM lists")["n"], "crawled": db.one("SELECT COALESCE(SUM(items),0) n FROM lists")["n"]}}
 
 
 def products(E, kind="own", q="", shop="", pick=""):
-    """kind=own: the person's products. kind=phones: the 5G tracker, 60 at a time, in stock first."""
+    """kind=own: the person's products. kind=phones: the 5G tracker, kind=cats: products of whole categories, 60 at a time, in stock first."""
     cond, args = "auto=0", []
-    if kind == "phones":
-        cond, args = "auto=1 AND title LIKE ?" + (" AND shop=?" if shop in ("rd", "jm") else ""), [f"%{q}%"] + ([shop] if shop in ("rd", "jm") else [])
+    if kind in ("phones", "cats"):
+        cond, args = f"auto={1 if kind == 'phones' else 2} AND title LIKE ?" + (" AND shop=?" if shop in ("rd", "jm") else ""), [f"%{q}%"] + ([shop] if shop in ("rd", "jm") else [])
         live = {r["pid"] for r in E.db.all("SELECT DISTINCT pid FROM state WHERE available=1")}
         ps = sorted(E.products(cond, *args), key=lambda p: p["id"] not in live)[:60]
     else:
@@ -153,8 +153,12 @@ def action(E, a, b):
             raise ValueError("; ".join(f"{k}: {v}" for k, v in errors.items()))
         return {"note": "; ".join(f"{k}: {v}" for k, v in errors.items())}
     if a == "crawl":
-        n = E.crawl("rd" if b.get("shop") == "rd" else "jm", list(b.get("urls") or [])[:600])
+        n = E.crawl("rd" if b.get("shop") == "rd" else "jm", list(b.get("urls") or [])[:3000])
         return {"n": n}
+    if a == "crawl_all":
+        return {"n": E.crawl_all("rd" if b.get("shop") == "rd" else "jm")}
+    if a == "list_track":
+        return {"n": E.track_list(int(b["id"]), b.get("on")), "max": E.CATEGORY_MAX}
     if a == "crawl_on":
         E.crawl_on(b.get("on"))
         return {}
@@ -166,6 +170,7 @@ def action(E, a, b):
         if b.get("do") == "delete":
             E.db.run("DELETE FROM list_items")
             E.db.run("DELETE FROM lists")
+            E.drop_untracked()
         else:
             E.db.run("UPDATE lists SET active=?", int(b.get("do") == "on"))
             E.wake_lists.set()
@@ -185,6 +190,7 @@ def action(E, a, b):
     if a == "list_delete":
         E.db.run("DELETE FROM list_items WHERE list=?", int(b["id"]))
         E.db.run("DELETE FROM lists WHERE id=?", int(b["id"]))
+        E.drop_untracked()
         return {}
     if a == "settings":
         for k, v in b.items():

@@ -55,6 +55,8 @@ SETTINGS = {
     "repeat_min": (0, 0, 1440, "Repeat stock alert (minutes)", "0 = one alert when it comes in stock. 5 = again every 5 minutes while it stays."),
     "list_min": (20, 3, 1440, "Crawl again every (minutes)", "Each category is read again this long after its last round."),
     "list_drop_pct": (5, 0, 90, "Crawler: price drop from (%)", "Alert for products found by the crawler."),
+    "crawlers": (6, 1, 20, "Categories at the same time", "For each shop. More = a round is through sooner; the shop's speed limit above still holds."),
+    "list_drop_rs": (0, 0, 100000, "Crawler: price drop from (₹)", "Smaller drops are saved but not sent. Set 300-500 when you crawl every category, or cheap items flood Telegram."),
     "offers_min": (30, 0, 1440, "Check offers every (minutes)", "Bank offers, No Cost EMI, coupons. 0 = off."),
     "offer_rs": (500, 0, 50000, "Offer alert from (₹)", "New or bigger offers below this are saved but not sent."),
     "list_pages": (400, 1, 2000, "Pages per category", "Reliance has 20 products a page, JioMart and collections 12."),
@@ -139,7 +141,7 @@ class DB:
         """)
         self.run("UPDATE scans SET status='stopped' WHERE status='running'")
         have = {r["name"] for r in self.all("PRAGMA table_info(lists)")}
-        for col in ("done INT DEFAULT 0", "total INT DEFAULT 0", "tried REAL"):
+        for col in ("done INT DEFAULT 0", "total INT DEFAULT 0", "tried REAL", "track INT DEFAULT 0"):
             if col.split()[0] not in have:
                 self.run("ALTER TABLE lists ADD COLUMN " + col)
         for table, col in (("products", "auto INT DEFAULT 0"), ("list_items", "code TEXT"), ("list_items", "ok INT DEFAULT 1"), ("list_items", "cat TEXT"), ("list_items", "brand TEXT")):
@@ -147,6 +149,7 @@ class DB:
                 self.run(f"ALTER TABLE {table} ADD COLUMN {col}")
         self.run("CREATE TABLE IF NOT EXISTS offers(pid TEXT PRIMARY KEY, at REAL, data TEXT, error TEXT)")
         self.run("CREATE INDEX IF NOT EXISTS ix_items ON list_items(slug)")
+        self.run("CREATE INDEX IF NOT EXISTS ix_drops ON list_items(changed) WHERE prev IS NOT NULL")
 
     def run(self, q, *a):
         with self.lock, self.c:
@@ -182,7 +185,7 @@ class Engine:
             self.clients[k].set_proxies(self.px[k]["list"] if self.px[k]["on"] else [])
         places = {r["pin"]: json.loads(r["data"]) for r in self.db.all("SELECT * FROM places")}
         self.rd, self.jm = shops.Reliance(rd), shops.JioMart(jm, places, lambda p: self.db.run("INSERT OR REPLACE INTO places VALUES(?,?)", p["pin"], json.dumps(p)))
-        self.stop_scan, self.scan_lock, self.add_lock, self.rd_info = set(), threading.Lock(), threading.Lock(), {}
+        self.stop_scan, self.scan_lock, self.add_lock, self.sync_lock, self.rd_info = set(), threading.Lock(), threading.Lock(), threading.RLock(), {}
         self.gates, self.told, self.wake_lists, self.busy = {}, {}, threading.Event(), {}
         self.tested = {"rd": {}, "jm": {}}
         self.pools, self.phones = {}, json.loads((self.db.one("SELECT v FROM settings WHERE k='phones'") or {"v": "null"})["v"])      # phones: the pincodes of the 5G tracker, or None
@@ -335,23 +338,58 @@ class Engine:
     def is_phone_list(self, L):
         return bool(self.phones and re.search(r"category=(smart-?phones?|smartphones-l3)$", L["url"]))
 
+    CATEGORY_MAX = 3000                                       # products that join from whole categories; every one is asked at every pincode, so there is a limit
+
     def sync_phones(self, shop):
-        """New 5G phones found by the crawler join the tracker."""
-        if not self.phones:
-            return 0
-        have, n = {r["slug"] for r in self.db.all("SELECT slug FROM products WHERE shop=?", shop)}, 0
-        for r in self.db.all("SELECT i.*, l.url lurl FROM list_items i JOIN lists l ON l.id=i.list WHERE l.shop=?", shop):
-            if r["slug"] in have or not self.is_phone_list({"url": r["lurl"]}) or not is_5g(r["title"]) or (shop == "rd" and not r["code"]):
-                continue
-            have.add(r["slug"])
-            with self.add_lock:
-                self.db.run("INSERT OR IGNORE INTO products(id,shop,slug,url,title,image,aff,extra,ways,pins,active,auto,created) VALUES(?,?,?,?,?,?,NULL,?,?,?,1,1,?)", self.next_id(shop), shop, r["slug"], r["url"], r["title"], r["image"],
-                            json.dumps({"article": r["code"], "size": "OS"}), shop, json.dumps(self.phones), time.time())
-            n += 1
-        if n:
-            log(f"[5G] {SHOP[shop]}: {n} new phones are tracked now")
-            self.wake.set()
-        return n
+        """What the crawler found joins the tracker: 5G phones (auto=1), and every product of a category marked "Track products" (auto=2)."""
+        n = collections.Counter()
+        with self.sync_lock:
+            have, room = {r["slug"]: r["auto"] for r in self.db.all("SELECT slug, auto FROM products WHERE shop=?", shop)}, self.CATEGORY_MAX - self.db.one("SELECT COUNT(*) n FROM products WHERE auto=2")["n"]
+            for L in self.db.all("SELECT * FROM lists WHERE shop=?", shop):
+                phone = self.is_phone_list(L)
+                if not phone and not L["track"]:
+                    continue
+                for r in self.db.all("SELECT * FROM list_items WHERE list=? ORDER BY ok DESC", L["id"]):
+                    kind = 1 if phone and is_5g(r["title"]) else 2 if L["track"] else 0
+                    if kind == 1 and have.get(r["slug"]) == 2:             # it came with a category first: now it belongs to the 5G phones
+                        self.db.run("UPDATE products SET auto=1, active=1, pins=? WHERE shop=? AND slug=?", json.dumps(self.phones), shop, r["slug"])
+                        have[r["slug"]] = 1
+                    if not kind or r["slug"] in have or (shop == "rd" and not r["code"]) or (kind == 2 and room <= 0):
+                        continue
+                    have[r["slug"]] = kind
+                    room -= kind == 2
+                    with self.add_lock:
+                        self.db.run("INSERT OR IGNORE INTO products(id,shop,slug,url,title,image,aff,extra,ways,pins,active,auto,created) VALUES(?,?,?,?,?,?,NULL,?,?,?,1,?,?)", self.next_id(shop), shop, r["slug"], r["url"], r["title"], r["image"],
+                                    json.dumps({"article": r["code"], "size": "OS"}), shop, json.dumps(self.phones if kind == 1 else self.category_pins()), kind, time.time())
+                    n[kind] += 1
+        for kind, what in ((1, "[5G] %s: %d new phones are tracked now"), (2, "[categories] %s: %d new products are tracked now")):
+            if n[kind]:
+                log(what % (SHOP[shop], n[kind]))
+                self.wake.set()
+        return sum(n.values())
+
+    def category_pins(self):
+        return self.phones or read_pins(env("DEFAULT_PINCODES", "125001"))[0]
+
+    def track_list(self, lid, on):
+        """Track products of one category on the Products page (stock and price at your pincodes), or stop that. -> how many are there now"""
+        L = self.db.one("SELECT * FROM lists WHERE id=?", lid)
+        if not L:
+            raise ValueError("Category not found.")
+        self.db.run("UPDATE lists SET track=? WHERE id=?", int(bool(on)), lid)
+        if on:
+            self.sync_phones(L["shop"])
+        else:
+            self.drop_untracked()
+        return self.db.one("SELECT COUNT(*) n FROM products WHERE auto=2")["n"]
+
+    def drop_untracked(self):
+        """Category products whose category is no longer tracked leave the Products page."""
+        gone = "SELECT id FROM products WHERE auto=2 AND NOT EXISTS (SELECT 1 FROM list_items i JOIN lists l ON l.id=i.list WHERE i.slug=products.slug AND l.shop=products.shop AND l.track=1)"
+        with self.sync_lock:
+            for t in ("state", "best", "prices", "offers"):
+                self.db.run(f"DELETE FROM {t} WHERE pid IN ({gone})")
+            self.db.run(f"DELETE FROM products WHERE id IN ({gone})")
 
     def add(self, text):
         """-> (product, is it new). The shop is asked first, so a wrong link is never saved."""
@@ -750,6 +788,15 @@ class Engine:
                 n += 1
         return n
 
+    def crawl_all(self, shop):
+        """The whole shop. JioMart: its middle level (that covers everything once); a very big one also gets its small categories, because one list ends after "Pages per category"."""
+        cats = self.categories(shop)
+        if shop == "jm":
+            top, deep = [c for c in cats if "l2_category=" in c["url"]], self.get("list_pages") * 12
+            big = {c["name"] for c in top if (c["count"] or 0) > deep}
+            cats = [c for c in cats if "smartphones-l3" in c["url"]] + top + [c for c in cats if "l3_category=" in c["url"] and c["group"] in big and "smartphones-l3" not in c["url"]]
+        return self.crawl(shop, [c["url"] for c in cats])
+
     def crawl_on(self, on):
         self.crawling = bool(on)
         self.db.run("INSERT OR REPLACE INTO settings VALUES('crawling',?)", "1" if on else "0")
@@ -758,7 +805,7 @@ class Engine:
 
     def check_list(self, L):
         shop, page, seen, drops, now = self.rd if L["shop"] == "rd" else self.jm, None, set(), [], time.time()
-        first, limit, ended = not L["checked"], self.get("list_drop_pct"), False
+        first, limit, rupees, ended = not L["checked"], self.get("list_drop_pct"), self.get("list_drop_rs"), False
         for _ in range(int(self.get("list_pages"))):
             row = self.db.one("SELECT active FROM lists WHERE id=?", L["id"])
             if not self.crawling or self.paused or not row or not row["active"]:
@@ -775,7 +822,7 @@ class Engine:
                     prev, changed = o["price"], now
                 if r["price"] > base:
                     base = r["price"]
-                elif r["price"] < base and (base - r["price"]) / base * 100 >= limit:
+                elif r["price"] < base and (base - r["price"]) / base * 100 >= limit and base - r["price"] >= rupees:
                     if r["ok"]:
                         drops.append((r, base, low))
                     base = r["price"]
@@ -790,7 +837,7 @@ class Engine:
             ended = True
         if ended:
             self.db.run("UPDATE lists SET checked=?, tried=?, items=?, error=? WHERE id=?", time.time(), time.time(), len(seen), None if seen else "the shop returned no products", L["id"])
-        if self.is_phone_list(L):
+        if self.is_phone_list(L) or L["track"]:
             self.sync_phones(L["shop"])
         drops.sort(key=lambda d: (d[0]["price"] - d[1]) / d[1])
         fresh = []
@@ -826,22 +873,28 @@ class Engine:
     def next_list(self, shop):
         """New categories first, then the one waiting longest. After a failure a category rests 5 minutes."""
         now = time.time()
-        for L in self.db.all("SELECT * FROM lists WHERE active=1 AND shop=? ORDER BY checked IS NOT NULL, checked, id", shop):
-            if (not L["checked"] or now - L["checked"] >= (min(3, self.get("list_min")) if self.is_phone_list(L) else self.get("list_min")) * 60) and (not L["error"] or now - (L["tried"] or 0) >= 300):
+        for L in sorted(self.db.all("SELECT * FROM lists WHERE active=1 AND shop=? ORDER BY checked IS NOT NULL, checked, id", shop), key=lambda L: not self.is_phone_list(L)):      # phones never wait behind hundreds of other categories
+            if L["id"] not in self.busy.values() and (not L["checked"] or now - L["checked"] >= (min(3, self.get("list_min")) if self.is_phone_list(L) else self.get("list_min")) * 60) and (not L["error"] or now - (L["tried"] or 0) >= 300):
                 return L
 
-    def list_loop(self, shop):
+    def list_loop(self, shop, worker=0):
+        me = f"{shop}{worker}"
         while True:
             self.wake_lists.clear()
-            L = None if self.paused or not self.crawling else self.next_list(shop)
+            with self.scan_lock:                              # two workers never take the same category
+                L = None if self.paused or not self.crawling or worker >= self.get("crawlers") else self.next_list(shop)
+                if L:
+                    self.busy[me] = L["id"]
             if L:
-                self.busy[shop] = L["id"]
                 try:
                     self.check_list(L)
                 except Exception as e:
                     self.db.run("UPDATE lists SET error=?, tried=? WHERE id=?", str(e)[:200] or type(e).__name__, time.time(), L["id"])
                     log(f"[crawl] {L['name']} failed: {e}")
-                self.busy.pop(shop, None)
+                self.busy.pop(me, None)
+                continue
+            if worker:
+                self.wake_lists.wait(10)
                 continue
             self.db.run("DELETE FROM alerts WHERE at<?", time.time() - 60 * 86400)
             self.db.run("DELETE FROM hits WHERE scan IN (SELECT id FROM scans WHERE at<?)", time.time() - 30 * 86400)
@@ -1123,7 +1176,7 @@ def main(phones=None):
     for w in ("rd", "jm"):
         if not all(tg_target(w)[:2]):
             log(f"[telegram] {SHOP[w]}: no bot token / chat id in .env, alerts stay on the dashboard")
-    for t, a in ((E.loop, ("rd",)), (E.loop, ("jm",)), (E.list_loop, ("rd",)), (E.list_loop, ("jm",)), (E.offer_loop, ("rd",)), (E.offer_loop, ("jm",)), (E.send_loop, ())):
+    for t, a in ((E.loop, ("rd",)), (E.loop, ("jm",)), *((E.list_loop, (w, i)) for w in ("rd", "jm") for i in range(20)), (E.offer_loop, ("rd",)), (E.offer_loop, ("jm",)), (E.send_loop, ())):
         threading.Thread(target=t, args=a, daemon=True).start()
     for token in {tg_target("rd")[0], tg_target("jm")[0], tg_target("jq")[0]} - {""}:
         Bot(E, token).start()
